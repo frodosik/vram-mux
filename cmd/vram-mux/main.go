@@ -62,9 +62,11 @@ type config struct {
 	MetricsListen string `env:"METRICS_LISTEN" default:"127.0.0.1:8082" help:"Address for /metrics, /requests and /health. Keep it private."`
 	SessionDir    string `env:"SESSION_DIR" help:"Strata's slot_save_path. Empty: a plain proxy, no disk cache."`
 
-	MaxGiB        float64 `name:"max-gib" env:"MAX_GIB" default:"40" help:"Total size cap of the session files, GiB. Least recently used go first."`
-	RetentionDays float64 `env:"RETENTION_DAYS" default:"7" help:"Delete session files unused for this many days."`
-	MinFreeMiB    float64 `name:"min-free-mib" env:"MIN_FREE_MIB" default:"4096" help:"Never leave less than this free on the session filesystem. Match Strata's --session-min-free-mib."`
+	MaxGiB               float64 `name:"max-gib" env:"MAX_GIB" default:"40" help:"Total size cap of the session files, GiB. Least recently used go first."`
+	RetentionDays        float64 `env:"RETENTION_DAYS" default:"7" help:"Delete session files unused for this many days."`
+	MinFreeMiB           float64 `name:"min-free-mib" env:"MIN_FREE_MIB" default:"4096" help:"Never leave less than this free on the session filesystem. Match Strata's --session-min-free-mib."`
+	PrefixRetentionHours float64 `name:"prefix-retention-hours" env:"PREFIX_RETENTION_HOURS" default:"48" help:"Delete intermediate turn-boundary files unused this many hours: fork points die young. Roots and conversation tips keep RETENTION_DAYS. 0: prefixes keep the full retention."`
+	EvictHalfLifeHours   float64 `name:"evict-half-life-hours" env:"EVICT_HALF_LIFE_HOURS" default:"8" help:"Age decay of the eviction score: a file's value halves every this many hours past its last use, so a stale reviewer yields to a fresh tip. 0: no decay, a flat per-GiB ranking."`
 
 	MinTokens             int     `env:"MIN_TOKENS" default:"15000" help:"Save conversations of at least this many tokens."`
 	ParkMinTokens         int     `env:"PARK_MIN_TOKENS" default:"-1" help:"Strata's --conversation-cache-min-tokens. -1 reads it from Strata."`
@@ -113,9 +115,9 @@ func (c *config) Validate() error {
 	}
 	if c.MaxGiB <= 0 || c.RetentionDays <= 0 || c.MinTokens < 1 || c.SnapshotBytesPerToken <= 0 || c.MaxBodyMiB < 1 ||
 		c.ShutdownS <= 0 || c.MinFreeMiB < 0 || c.IdleSaveS < 0 || c.MaxIdleSaveTokens < 0 || c.RegrowTokens < 0 ||
-		c.SaveMinGapPct < 0 || c.YieldRegrowTokens < 0 || c.Log.MaxSizeMiB < 1 ||
+		c.SaveMinGapPct < 0 || c.YieldRegrowTokens < 0 || c.PrefixRetentionHours < 0 || c.EvictHalfLifeHours < 0 || c.Log.MaxSizeMiB < 1 ||
 		c.VRAMMarginMiB < 0 || c.VRAMPollS <= 0 || c.DrainWaitS <= 0 || c.LoadTimeoutS <= 0 || c.BodyDivisor < 0 || c.MaxResidentStreak < 0 || c.GPUIndex < -1 {
-		return errors.New("sizes, limits and timeouts must be positive (--min-free-mib, --idle-save-s, --regrow-tokens, --max-resident-streak, --vram-margin-mib, --body-divisor and --gpu-index may be -1; --save-min-gap-pct and --yield-regrow-tokens may be 0)")
+		return errors.New("sizes, limits and timeouts must be positive (--min-free-mib, --idle-save-s, --regrow-tokens, --max-resident-streak, --vram-margin-mib, --body-divisor and --gpu-index may be -1; --save-min-gap-pct, --yield-regrow-tokens, --prefix-retention-hours and --evict-half-life-hours may be 0)")
 	}
 	if c.StrataModel == "" && len(c.Routes) == 0 {
 		return errors.New("--strata-model is required, or give at least one --route")
@@ -289,7 +291,10 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 	var st *store.Store
 	if cfg.SessionDir != "" {
 		st = store.New(store.Options{Dir: cfg.SessionDir, MaxBytes: maxBytes, Log: log, OnEvict: m.Evicted,
-			MaxAge: time.Duration(cfg.RetentionDays * 24 * float64(time.Hour)), MinFree: int64(cfg.MinFreeMiB * (1 << 20))})
+			MaxAge: time.Duration(cfg.RetentionDays * 24 * float64(time.Hour)), MinFree: int64(cfg.MinFreeMiB * (1 << 20)),
+			PrefixMaxAge:  time.Duration(cfg.PrefixRetentionHours * float64(time.Hour)),
+			EvictHalfLife: time.Duration(cfg.EvictHalfLifeHours * float64(time.Hour)),
+			RootMaxTokens: cfg.MinTokens})
 		if err := st.Load(); err != nil {
 			log.Warn("session folder unreadable; disk cache off, plain proxy", "dir", cfg.SessionDir, "err", err)
 			st = nil

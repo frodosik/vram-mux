@@ -12,6 +12,7 @@ import (
 // Metrics are the proxy's Prometheus metrics, all vram_mux_*.
 type Metrics struct {
 	requests, savesBy, skipped, failures, evictions, evictedBytes, reloads *prometheus.CounterVec
+	evictedMarginal                                                        *prometheus.CounterVec
 	saves, restores, savedBytes, restoredBytes, panics                     prometheus.Counter
 	saveSeconds, restoreSeconds                                            prometheus.Histogram
 	lastSave, lastRestore                                                  prometheus.Gauge
@@ -42,12 +43,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60}})
 	}
 	m := &Metrics{
-		requests:       vec("requests_total", "Generation requests by what the cache did.", "action"),
-		savesBy:        vec("saves_by_trigger_total", "Session files saved, by trigger.", "trigger"),
-		skipped:        vec("saves_skipped_total", "Saves not made, by reason.", "reason"),
-		failures:       vec("failures_total", "Saves and restores the engine refused or failed.", "op", "reason"),
-		evictions:      vec("evictions_total", "Session files deleted, by reason.", "reason"),
-		evictedBytes:   vec("evicted_bytes_total", "Bytes of session files deleted, by reason.", "reason"),
+		requests:     vec("requests_total", "Generation requests by what the cache did.", "action"),
+		savesBy:      vec("saves_by_trigger_total", "Session files saved, by trigger.", "trigger"),
+		skipped:      vec("saves_skipped_total", "Saves not made, by reason.", "reason"),
+		failures:     vec("failures_total", "Saves and restores the engine refused or failed.", "op", "reason"),
+		evictions:    vec("evictions_total", "Session files deleted, by reason.", "reason"),
+		evictedBytes: vec("evicted_bytes_total", "Bytes of session files deleted, by reason.", "reason"),
+		evictedMarginal: vec("evicted_marginal_tokens_total",
+			"Unique tokens lost to eviction: the tokens the deleted file added over its nearest surviving chain ancestor, by reason and role.", "reason", "kind"),
 		saves:          counter("saves_total", "Session files saved."),
 		restores:       counter("restores_total", "Session files restored."),
 		savedBytes:     counter("saved_bytes_total", "Bytes written to session files."),
@@ -69,7 +72,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			"The route holding the card and the model it answers for; 1 for the resident, 0 for the rest.")),
 			[]string{"route", "model"}),
 	}
-	reg.MustRegister(m.requests, m.savesBy, m.skipped, m.failures, m.evictions, m.evictedBytes, m.reloads,
+	reg.MustRegister(m.requests, m.savesBy, m.skipped, m.failures, m.evictions, m.evictedBytes, m.evictedMarginal, m.reloads,
 		m.saves, m.restores, m.savedBytes, m.restoredBytes, m.panics, m.swaps, m.prefillTokens,
 		m.saveSeconds, m.restoreSeconds, m.swapSeconds, m.swapBlocked, m.queue, m.resident, m.residentInfo,
 		m.lastSave, m.lastRestore)
@@ -91,10 +94,17 @@ func (m *Metrics) WatchStore(reg prometheus.Registerer, st *store.Store, maxByte
 	)
 }
 
-// Evicted counts a deleted file (the store's OnEvict).
-func (m *Metrics) Evicted(reason string, bytes int64) {
-	m.evictions.WithLabelValues(reason).Inc()
-	m.evictedBytes.WithLabelValues(reason).Add(float64(bytes))
+// Evicted counts a deleted file (the store's OnEvict): the file, its bytes, and
+// the marginal tokens the eviction lost. Non-score reasons report role "none"
+// and zero marginal tokens.
+func (m *Metrics) Evicted(ev store.EvictEvent) {
+	kind := ev.Kind
+	if kind == "" {
+		kind = "none"
+	}
+	m.evictions.WithLabelValues(ev.Reason).Inc()
+	m.evictedBytes.WithLabelValues(ev.Reason).Add(float64(ev.Bytes))
+	m.evictedMarginal.WithLabelValues(ev.Reason, kind).Add(float64(ev.MarginalTokens))
 }
 
 func (m *Metrics) saved(trigger string, bytes int64, d time.Duration) {

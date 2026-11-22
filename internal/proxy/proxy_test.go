@@ -1612,3 +1612,49 @@ func TestIdleCapRunsBeforeTheChainGate(t *testing.T) {
 		t.Errorf("%d files: the idle save past the cap ran", e.files())
 	}
 }
+
+// The marginal-token metric carries the deleted file's role: score evictions
+// report their role and unique tokens, non-score deletions land on kind "none"
+// with zero, so a chain thinning shows up as reason=size kind=prefix_alias.
+func TestEvictedMarginalMetric(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewMetrics(reg)
+	m.Evicted(store.EvictEvent{Reason: "size", Kind: "prefix_alias", Bytes: 1 << 30, MarginalTokens: 4000, TotalTokens: 11300})
+	m.Evicted(store.EvictEvent{Reason: "age", Kind: "prefix_alias", Bytes: 100, MarginalTokens: 16700, TotalTokens: 20000})
+	m.Evicted(store.EvictEvent{Reason: "superseded", Bytes: 1 << 30})
+	got := map[string]float64{}
+	ms, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range ms {
+		if mf.GetName() != "vram_mux_evicted_marginal_tokens_total" {
+			continue
+		}
+		for _, mtr := range mf.GetMetric() {
+			key := ""
+			for _, l := range mtr.GetLabel() {
+				key += l.GetName() + "=" + l.GetValue() + " "
+			}
+			got[key] = mtr.GetCounter().GetValue()
+		}
+	}
+	for k, want := range map[string]float64{
+		"kind=prefix_alias reason=size ": 4000,
+		"kind=prefix_alias reason=age ":  16700,
+		"kind=none reason=superseded ":   0,
+	} {
+		if got[k] != want {
+			t.Errorf("%s marginal %v, want %v", k, got[k], want)
+		}
+	}
+	if len(got) != 3 {
+		t.Errorf("marginal series %v, want exactly the three above", got)
+	}
+	// The file-count and byte counters keep the same reason labels as before.
+	for r, want := range map[string]float64{"size": 1, "age": 1, "superseded": 1} {
+		if v := counterValue(t, reg, "vram_mux_evictions_total", "reason", r); v != want {
+			t.Errorf("evictions{reason=%q} %v, want %v", r, v, want)
+		}
+	}
+}
