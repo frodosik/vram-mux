@@ -45,6 +45,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -62,11 +63,22 @@ type Options struct {
 	MaxBytes int64
 	MaxAge   time.Duration
 	MinFree  int64
-	OnEvict  func(reason string, bytes int64) // optional
 	Log      *slog.Logger
+	// RootMaxTokens is the root role ceiling: a file with a 1–2 key chain below
+	// this count is the shared opening a fork or the summarizer restores from.
+	// Wired from the cache's --min-tokens, so the role matches the root-floor
+	// admission exactly. 0: no file is a root.
+	RootMaxTokens int
+	// EvictHalfLife is the exponential age decay of the eviction score:
+	// decay = 2^(−age/halfLife). 0: no decay, the score is the flat value.
+	EvictHalfLife time.Duration
+	// PrefixMaxAge is the shorter age limit for intermediate prefix aliases
+	// (turn boundaries); 0: prefixes keep MaxAge like every other role.
+	PrefixMaxAge time.Duration
 	// for tests; default to statfs and the wall clock
 	FreeSpace func(dir string) (int64, error)
 	Now       func() time.Time
+	OnEvict   func(EvictEvent) // optional
 }
 
 // Entry is one file.
@@ -75,6 +87,12 @@ type Entry struct {
 	Tokens                      int
 	Size                        int64
 	Used                        time.Time
+	// Chain is the full key chain of the conversation this file was saved for,
+	// raw message hashes with no namespace prefix, as recorded by Commit and
+	// replayed from chain.jsonl at Load. It lets eviction measure the unique
+	// tokens this file adds over its nearest surviving ancestor. Empty for a
+	// legacy file, a torn chain line, or a file predating chains.
+	Chain []string
 }
 
 // FileName is the name of the file for this namespace, fingerprint, key and
@@ -110,6 +128,21 @@ type Store struct {
 	mu       sync.Mutex
 	entries  map[string]*Entry // by namespace/fingerprint/key
 	prefixes map[string]*Entry // chain keys of earlier turns, keyed the same; an entry is the file saved for its key, and alias-to-latest entries are filtered by the prompt length in Lookup
+	// droppedSinceCompact counts tracked drops since the last chain compaction;
+	// mu held. It sizes the compactChains pass inside Prune.
+	droppedSinceCompact int
+}
+
+// EvictEvent describes one file's eviction for metrics and logging. Score
+// evictions report Kind and MarginalTokens; the non-score reasons (age,
+// fingerprint, superseded, duplicates, unreadable, truncated, stale temporaries)
+// report an empty Kind and zero MarginalTokens.
+type EvictEvent struct {
+	Reason, Kind   string
+	Bytes          int64
+	MarginalTokens int
+	TotalTokens    int
+	Namespace      string
 }
 
 // New returns an empty store; Load reads the folder.
@@ -121,7 +154,7 @@ func New(opt Options) *Store {
 		opt.Now = time.Now
 	}
 	if opt.OnEvict == nil {
-		opt.OnEvict = func(string, int64) {}
+		opt.OnEvict = func(EvictEvent) {}
 	}
 	if opt.Log == nil {
 		opt.Log = slog.Default()
@@ -154,21 +187,21 @@ func (s *Store) Load() error {
 		case err != nil || !info.Mode().IsRegular():
 		case tempRe.MatchString(name) || chainRe.MatchString(name):
 			if s.opt.Now().Sub(info.ModTime()) > time.Hour { // a recent one may still be written
-				s.remove(name, "stale_temporary", info.Size())
+				s.remove(name, "stale_temporary", info.Size(), EvictEvent{}, 0)
 			}
 		case !strings.HasPrefix(name, "dc-") || !strings.HasSuffix(name, ".session"):
 			// not ours
 		default:
 			ns, fp, key, m := splitName(name)
 			if m == nil || info.Size() == 0 {
-				s.remove(name, "unreadable", info.Size()) // an older format, or a broken write
+				s.remove(name, "unreadable", info.Size(), EvictEvent{}, 0) // an older format, or a broken write
 				continue
 			}
 			tokens, _ := strconv.Atoi(m[len(m)-1])
 			e := &Entry{Namespace: ns, Fingerprint: fp, Key: key, Tokens: tokens, Size: info.Size(), Used: info.ModTime()}
 			if old := s.entries[ns+"/"+fp+"/"+key]; old != nil { // one key, two token counts: keep the longer
 				if old.Tokens >= tokens {
-					s.remove(name, "duplicate", e.Size)
+					s.remove(name, "duplicate", e.Size, EvictEvent{}, 0)
 					continue
 				}
 				s.drop(old, "duplicate")
@@ -194,22 +227,41 @@ func splitName(name string) (namespace, fingerprint, key string, m []string) {
 	return "", "", "", nil
 }
 
-func (s *Store) remove(name, why string, size int64) {
+// remove unlinks a file, logs the evict line, and fires the event. ev carries
+// the role and marginal values for score evictions; empty Kind and zero counts
+// for the load-time cleanups and the non-score reasons. mu held.
+func (s *Store) remove(name, why string, size int64, ev EvictEvent, score float64) {
 	if err := os.Remove(filepath.Join(s.opt.Dir, name)); err != nil && !os.IsNotExist(err) {
 		s.opt.Log.Warn("remove file", "file", name, "reason", why, "err", err)
 		return
 	}
-	s.opt.Log.Info("evict", "file", name, "reason", why, "bytes", size)
-	s.opt.OnEvict(why, size)
+	fields := []any{"file", name, "reason", why, "bytes", size}
+	if ev.Kind != "" {
+		fields = append(fields, "kind", ev.Kind, "tokens", ev.TotalTokens, "marginal_tokens", ev.MarginalTokens)
+		if score > 0 {
+			fields = append(fields, "score", score)
+		}
+	}
+	s.opt.Log.Info("evict", fields...)
+	if s.opt.OnEvict != nil {
+		ev.Reason, ev.Bytes = why, size
+		s.opt.OnEvict(ev)
+	}
 }
 
-// drop removes e from the index and the disk; mu held. Prefix keys that point
-// to this entry go with it: a prefix key must never name a file that is gone.
-// The last-key slot is deleted only when it holds this entry: a turn-boundary
-// alias and the last-key file can share a key, and evicting the boundary must
-// not drop the newer entry of that key, whose file would then sit on disk with
-// nothing counting it.
+// drop removes e from the index and the disk; mu held.
 func (s *Store) drop(e *Entry, why string) {
+	s.dropWithMeta(e, why, "", 0, 0)
+}
+
+// dropWithMeta is drop with the eviction role, marginal tokens and score: the
+// evict line and the event carry what chose the file. Prefix keys that point to
+// this entry go with it: a prefix key must never name a file that is gone. The
+// last-key slot is deleted only when it holds this entry: a turn-boundary alias
+// and the last-key file can share a key, and evicting the boundary must not drop
+// the newer entry of that key, whose file would then sit on disk with nothing
+// counting it. mu held.
+func (s *Store) dropWithMeta(e *Entry, why, kind string, deltaT int, score float64) {
 	id := e.Namespace + "/" + e.Fingerprint + "/" + e.Key
 	if s.entries[id] == e {
 		delete(s.entries, id)
@@ -219,7 +271,8 @@ func (s *Store) drop(e *Entry, why string) {
 			delete(s.prefixes, id)
 		}
 	}
-	s.remove(e.Name(), why, e.Size)
+	s.droppedSinceCompact++
+	s.remove(e.Name(), why, e.Size, EvictEvent{Kind: kind, MarginalTokens: deltaT, TotalTokens: e.Tokens, Namespace: e.Namespace}, score)
 }
 
 // byAge lists the tracked files, least recently used first; mu held.
@@ -268,6 +321,101 @@ func (s *Store) owners(name string) []*Entry {
 	return out
 }
 
+// entryKind classifies an entry's role: root (the shared opening: a 1–2 key
+// chain below the RootMaxTokens ceiling, checked first so a root living in the
+// prefix index after conversations grew past it is still a root), last_key (the
+// tip: the entry the entries index holds for its own key), prefix_alias (the
+// turn boundary in between); mu held. A 2-key file at or above the ceiling is a
+// turn-2 fork point the short rule admits by size, not a root.
+func (s *Store) entryKind(e *Entry) string {
+	if len(e.Chain) > 0 && len(e.Chain) <= 2 && e.Tokens < s.opt.RootMaxTokens {
+		return "root"
+	}
+	if s.entries[e.Namespace+"/"+e.Fingerprint+"/"+e.Key] == e {
+		return "last_key"
+	}
+	return "prefix_alias"
+}
+
+// marginalTokens is the unique tokens lost if this one file were deleted: the
+// tokens beyond its nearest surviving chain ancestor. A chain of one key, no
+// chain in memory, or no surviving usable ancestor gives the full count, so an
+// unchained or sole-file entry is never undervalued; the clamp at 1 keeps a
+// degenerate equal-token entry scoring minimal instead of 0. mu held.
+func (s *Store) marginalTokens(e *Entry) int {
+	if len(e.Chain) <= 1 {
+		return max(e.Tokens, 1)
+	}
+	for i := len(e.Chain) - 2; i >= 0; i-- {
+		aid := e.Namespace + "/" + e.Fingerprint + "/" + e.Chain[i]
+		anc := s.entries[aid]
+		if anc == nil {
+			anc = s.prefixes[aid]
+		}
+		if anc == nil || anc == e || anc.Tokens > e.Tokens {
+			continue // gone, itself, or deeper than the entry
+		}
+		return max(e.Tokens-anc.Tokens, 1)
+	}
+	return max(e.Tokens, 1) // a sole checkpoint: deleting it loses the whole conversation
+}
+
+// evictionScore measures how valuable keeping e is: the unique tokens its file
+// adds per GiB of disk, weighted by role, decayed exponentially with age. The
+// lowest score is evicted first; mu held.
+func (s *Store) evictionScore(e *Entry, now time.Time) (score float64, kind string, deltaT int) {
+	kind = s.entryKind(e)
+	deltaT = s.marginalTokens(e)
+	sizeGiB := float64(e.Size) / float64(1<<30)
+	if sizeGiB < 1.0/1024.0 {
+		sizeGiB = 1.0 / 1024.0 // a 1 MiB floor: zero-byte and tiny files cannot win by division
+	}
+	w := 1.0
+	switch kind {
+	case "root":
+		w = 10.0 // tiny size, massive compaction reuse
+	case "last_key":
+		w = 3.0 // a conversation tip outranks its intermediate fork points
+	}
+	age := now.Sub(e.Used)
+	if age < 0 {
+		age = 0 // clock skew: decay never exceeds 1.0
+	}
+	decay := 1.0
+	if s.opt.EvictHalfLife > 0 {
+		decay = math.Pow(2, -age.Seconds()/s.opt.EvictHalfLife.Seconds())
+	}
+	return (float64(deltaT) / sizeGiB) * w * decay, kind, deltaT
+}
+
+// pickVictim is the tracked file with the lowest eviction score. Scores equal
+// within 1e-9 break by older last-use, then lexicographically smaller file
+// name, so the order is deterministic; mu held. Every victim is re-picked from
+// the survivors: a chain's marginal values shift the moment an ancestor goes,
+// and a pre-sorted order would wipe a whole chain.
+func (s *Store) pickVictim(now time.Time) (*Entry, string, int, float64) {
+	var best *Entry
+	var bk string
+	var bt int
+	var bs float64
+	for _, e := range s.all() {
+		sc, k, dt := s.evictionScore(e, now)
+		if best == nil {
+			best, bk, bt, bs = e, k, dt, sc
+			continue
+		}
+		switch {
+		case sc < bs-1e-9:
+			best, bk, bt, bs = e, k, dt, sc
+		case sc > bs+1e-9:
+			continue
+		case e.Used.Before(best.Used) || (e.Used.Equal(best.Used) && e.Name() < best.Name()):
+			best, bk, bt, bs = e, k, dt, sc // tie: older use first, then smaller name
+		}
+	}
+	return best, bk, bt, bs
+}
+
 // Stats is the number of files and their total size: what the store tracks is
 // what is on disk.
 func (s *Store) Stats() (files int, bytes int64) {
@@ -283,21 +431,38 @@ func (s *Store) total() (t int64) {
 	return t
 }
 
-// Prune applies the age limit and the size cap, oldest use first. Global:
-// total disk across every namespace, so one model's cache cannot starve the
-// folder for the others.
+// Prune runs two passes: the role-aware age limit, then the size cap. The age
+// pass expires prefix aliases at PrefixMaxAge (the short fork window), roots and
+// tips at MaxAge. The size cap evicts one lowest-score file at a time,
+// re-scoring the survivors after every drop, so a chain thins geometrically
+// instead of being wiped. Global: total disk across every namespace, so one
+// model's cache cannot starve the folder for the others.
 func (s *Store) Prune() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.opt.Now()
 	total := s.total()
 	for _, e := range s.byAge() {
-		if s.opt.Now().Sub(e.Used) > s.opt.MaxAge {
-			total -= e.Size
-			s.drop(e, "age")
-		} else if total > s.opt.MaxBytes {
-			total -= e.Size
-			s.drop(e, "size")
+		kind := s.entryKind(e)
+		ttl := s.opt.MaxAge
+		if kind == "prefix_alias" && s.opt.PrefixMaxAge > 0 && (ttl <= 0 || s.opt.PrefixMaxAge < ttl) {
+			ttl = s.opt.PrefixMaxAge
 		}
+		if ttl > 0 && now.Sub(e.Used) > ttl {
+			total -= e.Size
+			s.dropWithMeta(e, "age", kind, s.marginalTokens(e), 0)
+		}
+	}
+	for total > s.opt.MaxBytes {
+		v, kind, dt, sc := s.pickVictim(now)
+		if v == nil {
+			break
+		}
+		total -= v.Size
+		s.dropWithMeta(v, "size", kind, dt, sc)
+	}
+	if s.droppedSinceCompact >= 100 {
+		s.compactChains()
 	}
 }
 
@@ -403,16 +568,18 @@ func (s *Store) Reserve(need int64) bool {
 	if need > s.opt.MaxBytes || free+total-need < s.opt.MinFree {
 		return false
 	}
-	for _, e := range s.byAge() {
-		if total+need <= s.opt.MaxBytes && free-need >= s.opt.MinFree {
+	now := s.opt.Now()
+	for total+need > s.opt.MaxBytes || free-need < s.opt.MinFree {
+		v, kind, dt, sc := s.pickVictim(now)
+		if v == nil {
 			break
 		}
 		why := "size"
 		if total+need <= s.opt.MaxBytes {
 			why = "disk"
 		}
-		total, free = total-e.Size, free+e.Size
-		s.drop(e, why)
+		total, free = total-v.Size, free+v.Size
+		s.dropWithMeta(v, why, kind, dt, sc)
 	}
 	return true
 }
@@ -540,7 +707,10 @@ func (s *Store) Commit(namespace, fingerprint string, keys []string, planned, to
 	key := keys[len(keys)-1]
 	id := namespace + "/" + fingerprint + "/" + key
 	plannedName := FileName(namespace, fingerprint, key, planned)
-	e := &Entry{Namespace: namespace, Fingerprint: fingerprint, Key: key, Tokens: planned}
+	// The chain is stored as an independent copy: the cache's live slice is
+	// mutated by later turns, and a chain that shifts with its caller would
+	// measure the wrong ancestors.
+	e := &Entry{Namespace: namespace, Fingerprint: fingerprint, Key: key, Tokens: planned, Chain: append([]string(nil), keys...)}
 	// An older save of this same key is superseded. Its file is a different name,
 	// so it goes now: deleting the entry alone leaves it on disk, uncounted,
 	// outside the cap, the LRU and the age limit for good.
@@ -564,7 +734,7 @@ func (s *Store) Commit(namespace, fingerprint string, keys []string, planned, to
 		// Nothing to index. The engine's file is then under the planned name: the
 		// leftover of a rename that failed. Unlink it; the caller never hears of it.
 		if e.Name() != plannedName {
-			s.remove(plannedName, "not_indexed", 0)
+			s.remove(plannedName, "not_indexed", 0, EvictEvent{}, 0)
 		}
 		return Entry{}, fmt.Errorf("saved file: %w", err)
 	}
@@ -651,6 +821,9 @@ func (s *Store) rebuildChains() {
 		if e == nil || e.Name() != l.Name {
 			continue // the file is gone, renamed, or pruned: the line goes
 		}
+		if len(e.Chain) == 0 {
+			e.Chain = l.Keys // replayed chain: the committed key slice of this file
+		}
 		for _, k := range l.Keys {
 			if k == l.Key {
 				continue
@@ -670,6 +843,25 @@ func (s *Store) rebuildChains() {
 			delete(s.entries, id) // a turn-boundary alias, not a last-key checkpoint
 		}
 	}
+	// Descendant fallback, applied after the promotion so "prefix entry" means the
+	// final disjoint index: a prefix file with no line of its own (its own line
+	// torn, or written by an older version) recovers its chain from a surviving
+	// descendant line — up to and including the key where it was terminal.
+	for _, line := range kept {
+		var l chainLine
+		if json.Unmarshal([]byte(line), &l) != nil {
+			continue // kept lines parse; this is defensive
+		}
+		for i, k := range l.Keys {
+			if k == l.Key {
+				break
+			}
+			pe := s.prefixes[l.Namespace+"/"+l.Fingerprint+"/"+k]
+			if pe != nil && len(pe.Chain) == 0 {
+				pe.Chain = append([]string(nil), l.Keys[:i+1]...)
+			}
+		}
+	}
 	if len(kept) > 0 {
 		tmp := filepath.Join(s.opt.Dir, ".chain.jsonl.tmp")
 		out := strings.Join(kept, "\n") + "\n"
@@ -677,6 +869,48 @@ func (s *Store) rebuildChains() {
 			if err := os.Rename(tmp, s.chainPath()); err != nil {
 				s.opt.Log.Warn("chain rename", "err", err)
 			}
+		}
+	}
+}
+
+// compactChains rewrites chain.jsonl keeping only the lines the startup replay
+// would keep — the lines naming a file the entries index still owns with the
+// recorded name — through the atomic .chain.jsonl.tmp rename. It bounds the
+// file, which appendChain rewrites whole on every commit, at the size the live
+// chains need. The filter matches rebuildChains exactly, so Load replays the
+// same prefix index after a compaction as without one. mu held.
+func (s *Store) compactChains() {
+	s.droppedSinceCompact = 0
+	raw, err := os.ReadFile(s.chainPath())
+	if err != nil {
+		return
+	}
+	var kept []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		var l chainLine
+		if json.Unmarshal([]byte(line), &l) != nil {
+			continue
+		}
+		e := s.entries[l.Namespace+"/"+l.Fingerprint+"/"+l.Key]
+		if e == nil || e.Name() != l.Name {
+			continue // the line names a file the index no longer owns
+		}
+		kept = append(kept, line)
+	}
+	if len(kept) == 0 {
+		if err := os.Remove(s.chainPath()); err != nil && !os.IsNotExist(err) {
+			s.opt.Log.Warn("chain compact", "err", err)
+		}
+		return
+	}
+	tmp := filepath.Join(s.opt.Dir, ".chain.jsonl.tmp")
+	out := strings.Join(kept, "\n") + "\n"
+	if err := os.WriteFile(tmp, []byte(out), 0o600); err == nil {
+		if err := os.Rename(tmp, s.chainPath()); err != nil {
+			s.opt.Log.Warn("chain compact rename", "err", err)
 		}
 	}
 }
