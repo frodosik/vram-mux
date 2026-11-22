@@ -32,7 +32,9 @@
       `TestMarginalEvictionGeometricThinning` (after evicting K1, K3 goes before K2)
 - [x] 2.4 Rewrite the `Reserve(need)` size/disk loop to iterative `pickVictim` with `disk`/`size`
       reasons, keeping the pre-check (impossible `need` → false, nothing evicted); verify
-      `TestDiskFloorWins`, `TestCapAndLRU` updated to score order, and an impossible-reserve test
+      `TestDiskFloorWins` and `TestCapAndLRU` pass unchanged — unchained files share one score, so
+      the oldest wins by the tie-break, and `TestMarginalEvictionGeometricThinning` is the fixture
+      that proves the score, not LRU, picks the victim; an impossible-reserve test
 - [x] 2.5 Verify `TestMarginalEviction27BReviewerLifecycle` (fresh 12 GiB tip survives 1.6 GiB
       Strata forks; 24 h stale tip loses to a recent Strata `last_key`) and
       `TestMarginalEvictionProtectsChainRoot`
@@ -78,8 +80,11 @@
 ## 6. Restart continuity, invariants, docs
 
 - [x] 6.1 `TestMarginalEvictionSurvivesRestart`: commit chains, reload via `Load()`, assert
-      `entryKind`, `marginalTokens`, and full victim order match pre-restart; assert
-      `Stats() == disk` after every eviction path
+      `entryKind`, `marginalTokens` and victim order match pre-restart over the same surviving set;
+      assert the tip-death re-roll — the deepest surviving checkpoint scores as `last_key` with full
+      `ΔT`, keeps `MaxAge` (not `PrefixMaxAge`) past `--prefix-retention-hours`, and is served
+      unfiltered by `Lookup` for a prompt bound below its tokens; assert `Stats() == disk` after every
+      eviction path
 - [x] 6.2 Non-score paths: fingerprint, superseded, duplicate, unreadable, truncated,
       stale_temporary, adopt, changed, not_indexed, restore_failed — confirm no panic with nil
       chains and events carry zero kind/marginal; verify existing store/proxy tests pass

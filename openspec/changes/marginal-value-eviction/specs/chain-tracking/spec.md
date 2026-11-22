@@ -22,12 +22,16 @@ slice cannot change.
 
 ### Requirement: Chain replayed at startup
 The store SHALL rebuild each surviving entry's chain from the `chain.jsonl` side index at
-`Load()`, so role classification and eviction score after a restart match the pre-restart
-process.
+`Load()`, so role classification and eviction score after a restart follow the surviving index.
 
 #### Scenario: Restart continuity
 - **WHEN** a store with committed chains is shut down and re-`Load()` from the same folder
-- **THEN** every surviving entry's chain, role, and marginal value match what they were before the restart, and the eviction victim order under the same cap is identical
+- **THEN** every surviving entry's chain matches what it was before the restart, and roles follow the
+  surviving index: over the same surviving set the kinds, `ΔT` and victim order are identical
+- **AND WHEN** a chain's deepest file was evicted before the restart, its deepest surviving
+  checkpoint is indexed in `entries` and scored as a tip — weight 3, full `ΔT`, served unfiltered by
+  `Lookup`, and it keeps `--retention-days` instead of `--prefix-retention-hours`, because the
+  boundary role only exists while a deeper file of the same chain survives
 
 #### Scenario: Missing own line recovers from a descendant
 - **WHEN** a surviving prefix file has no line of its own in `chain.jsonl` (its line was torn or written by an older version) and its key appears at index `idx` inside a surviving descendant line's key chain

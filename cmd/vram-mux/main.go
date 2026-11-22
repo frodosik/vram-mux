@@ -62,7 +62,7 @@ type config struct {
 	MetricsListen string `env:"METRICS_LISTEN" default:"127.0.0.1:8082" help:"Address for /metrics, /requests and /health. Keep it private."`
 	SessionDir    string `env:"SESSION_DIR" help:"Strata's slot_save_path. Empty: a plain proxy, no disk cache."`
 
-	MaxGiB               float64 `name:"max-gib" env:"MAX_GIB" default:"40" help:"Total size cap of the session files, GiB. Least recently used go first."`
+	MaxGiB               float64 `name:"max-gib" env:"MAX_GIB" default:"40" help:"Total size cap of the session files, GiB. The lowest marginal-value score goes first; age breaks ties."`
 	RetentionDays        float64 `env:"RETENTION_DAYS" default:"7" help:"Delete session files unused for this many days."`
 	MinFreeMiB           float64 `name:"min-free-mib" env:"MIN_FREE_MIB" default:"4096" help:"Never leave less than this free on the session filesystem. Match Strata's --session-min-free-mib."`
 	PrefixRetentionHours float64 `name:"prefix-retention-hours" env:"PREFIX_RETENTION_HOURS" default:"48" help:"Delete intermediate turn-boundary files unused this many hours: fork points die young. Roots and conversation tips keep RETENTION_DAYS. 0: prefixes keep the full retention."`

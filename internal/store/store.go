@@ -443,16 +443,19 @@ func (s *Store) Prune() {
 	now := s.opt.Now()
 	total := s.total()
 	for _, e := range s.byAge() {
-		kind := s.entryKind(e)
+		kind := s.entryKind(e) // only the TTL choice uses the role; a TTL death is not a score loss
 		ttl := s.opt.MaxAge
 		if kind == "prefix_alias" && s.opt.PrefixMaxAge > 0 && (ttl <= 0 || s.opt.PrefixMaxAge < ttl) {
 			ttl = s.opt.PrefixMaxAge
 		}
 		if ttl > 0 && now.Sub(e.Used) > ttl {
 			total -= e.Size
-			s.dropWithMeta(e, "age", kind, s.marginalTokens(e), 0)
+			s.dropWithMeta(e, "age", "", 0, 0)
 		}
 	}
+	// pickVictim walks every tracked file's chain per drop, so a pass dropping n of
+	// N costs O(n·N·chain): trivial at the production shape (~25 files), minutes
+	// for thousands of small files.
 	for total > s.opt.MaxBytes {
 		v, kind, dt, sc := s.pickVictim(now)
 		if v == nil {

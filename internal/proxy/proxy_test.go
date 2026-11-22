@@ -1614,13 +1614,14 @@ func TestIdleCapRunsBeforeTheChainGate(t *testing.T) {
 }
 
 // The marginal-token metric carries the deleted file's role: score evictions
-// report their role and unique tokens, non-score deletions land on kind "none"
-// with zero, so a chain thinning shows up as reason=size kind=prefix_alias.
+// report their role and unique tokens, non-score deletions — the age pass, a
+// superseded write — land on kind "none" with zero, so a TTL death never reads
+// as tokens destroyed by eviction.
 func TestEvictedMarginalMetric(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m := NewMetrics(reg)
 	m.Evicted(store.EvictEvent{Reason: "size", Kind: "prefix_alias", Bytes: 1 << 30, MarginalTokens: 4000, TotalTokens: 11300})
-	m.Evicted(store.EvictEvent{Reason: "age", Kind: "prefix_alias", Bytes: 100, MarginalTokens: 16700, TotalTokens: 20000})
+	m.Evicted(store.EvictEvent{Reason: "age", Bytes: 100, TotalTokens: 20000})
 	m.Evicted(store.EvictEvent{Reason: "superseded", Bytes: 1 << 30})
 	got := map[string]float64{}
 	ms, err := reg.Gather()
@@ -1641,7 +1642,7 @@ func TestEvictedMarginalMetric(t *testing.T) {
 	}
 	for k, want := range map[string]float64{
 		"kind=prefix_alias reason=size ": 4000,
-		"kind=prefix_alias reason=age ":  16700,
+		"kind=none reason=age ":          0,
 		"kind=none reason=superseded ":   0,
 	} {
 		if got[k] != want {

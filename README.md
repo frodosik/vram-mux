@@ -99,8 +99,12 @@ answer.
 `dc-<ns>-<fingerprint>-<key>-<tokens>.session`. `Covered` — "this is already on disk" — checks only the last key. The
 prefix index never aliases forward to a longer descendant's file. The fingerprint covers the engine's model, version,
 context, KV type and control vector; when any change, the old files are deleted, since the engine rejects them anyway.
-Files unused for `--retention-days` are deleted; the total is capped at `--max-gib`, least recently used first; before a
-save the store evicts until the file fits under the cap and leaves `--min-free-mib` free, and skips the save if it doesn't.
+Files unused for `--retention-days` are deleted — a turn-boundary prefix alias at the shorter
+`--prefix-retention-hours`; the total is capped at `--max-gib`, lowest marginal-value score first (unique tokens over
+the nearest surviving chain ancestor, weighed by role, decayed by age), age breaking ties; before a save the store
+evicts until the file fits under the cap and leaves `--min-free-mib` free, and skips the save if it doesn't. Roles
+follow the surviving index: after a restart the deepest surviving checkpoint of a chain is scored as a tip, so it
+keeps `--retention-days` and is served unfiltered by `Lookup`.
 The store's counts are the folder: a key keeps one file, so a save of the same last chain key deletes the older file of
 that key, and the cap counts the turn-boundary files the prefix index holds — `vram_mux_files` and `vram_mux_bytes` cover
 every session file the store owns, not the last-key files alone.
@@ -155,7 +159,7 @@ Every flag also has its UPPERCASE env var; the flag wins.
 | `--prefix-retention-hours` | `PREFIX_RETENTION_HOURS` | `48` | delete turn-boundary prefix aliases unused this long; `0` = prefixes keep `--retention-days` like every other file |
 | `--evict-half-life-hours` | `EVICT_HALF_LIFE_HOURS` | `8` | age decay of the eviction ranking: a file's score halves every this many hours; `0` = no decay |
 | `--min-free-mib` | `MIN_FREE_MIB` | `4096` | free space to keep on the session disk |
-| `--min-tokens` | `MIN_TOKENS` | `15000` | don't save shorter conversations |
+| `--min-tokens` | `MIN_TOKENS` | `15000` | don't save shorter conversations; it is also the ceiling for a file to count as a chain root in the eviction score |
 | `--park-min-tokens` | `PARK_MIN_TOKENS` | `-1` | engine's `--conversation-cache-min-tokens`; `-1` reads it from Strata |
 | `--regrow-tokens` | `REGROW_TOKENS` | `4096` | save again once a conversation grew this much past its file; setting it to `0` tightens the exact-key gate to exact-match |
 | `--save-min-gap-pct` | `SAVE_MIN_GAP_PCT` | `3` | chain-wide gap for switch and idle: `max(--regrow-tokens, tokens × this percent)`; `0` = base floor only |

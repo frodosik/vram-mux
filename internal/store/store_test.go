@@ -1783,7 +1783,7 @@ func TestMarginalEvictionSurvivesRestart(t *testing.T) {
 	s2 := New(Options{Dir: dir, MaxBytes: gib(0.105), MaxAge: 7 * 24 * time.Hour, MinFree: 100,
 		RootMaxTokens: 5000, EvictHalfLife: 0,
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), FreeSpace: func(string) (int64, error) { return 1 << 40, nil },
-		Now: func() time.Time { return now }})
+		Now: func() time.Time { return now.Add(4 * time.Hour) }})
 	if err := s2.Load(); err != nil {
 		t.Fatal(err)
 	}
@@ -1800,6 +1800,8 @@ func TestMarginalEvictionSurvivesRestart(t *testing.T) {
 	if len(s2.entries[ns+"/"+fp+"/"+key(5)].Chain) != 5 {
 		t.Errorf("K4's chain after restart %v, want the replayed 5 keys", s2.entries[ns+"/"+fp+"/"+key(5)].Chain)
 	}
+	// EvictHalfLife 0 makes decay flat, so the clock does not shift the scores; name it in a
+	// half-life fixture.
 	v, kind, dt, _ := s2.pickVictim(now)
 	if v == nil || v.Key != key(5) {
 		t.Errorf("after restart the cheapest victim is %v, want K4: the replayed chains give the same scores", v)
@@ -1809,6 +1811,63 @@ func TestMarginalEvictionSurvivesRestart(t *testing.T) {
 	}
 	s2.mu.Unlock()
 	assertDiskMatchesStats(t, dir, s2)
+
+	// The tip-death re-roll: when a chain's deepest file is gone before the restart, its deepest surviving
+	// checkpoint is indexed in entries and scored as a tip — weight 3, full ΔT, served unfiltered by Lookup,
+	// and it keeps --retention-days, so --prefix-retention-hours no longer applies to it.
+	s3, dir2, _ := newStore(t, gib(2.0), 1<<40)
+	s3.opt.RootMaxTokens = 5000
+	s3.opt.EvictHalfLife = 0
+	s3.opt.PrefixMaxAge = 3 * time.Hour
+	s3.opt.Now = func() time.Time { return now }
+	boundary := fsz(0.1)
+	tip := fsz(0.1)
+	engineSave(t, s3, dir2, keys16(3), 1000, boundary, now.Add(-2*time.Hour))
+	engineSave(t, s3, dir2, keys16(5), 1300, tip, now.Add(-time.Hour))
+	s3.mu.Lock()
+	if s3.prefixes[ns+"/"+fp+"/"+key(3)] == nil {
+		s3.mu.Unlock()
+		t.Fatal("the boundary alias must exist before the restart")
+	}
+	s3.mu.Unlock()
+	s3.opt.MaxBytes = gib(0.1) // the tip's score (3 x 300) is the cheapest: the tip dies, the boundary stays
+	s3.Prune()
+	if exists(dir2, name(5, 1300)) {
+		t.Fatalf("the tip survived the size pass; the re-roll case needs the tip gone")
+	}
+	// The restart clock is 4 hours past the saves: the boundary is 6 hours old, past the 3-hour prefix TTL,
+	// so the age pass must spare it as a last_key file under --retention-days.
+	s4 := New(Options{Dir: dir2, MaxBytes: gib(0.1), MaxAge: 7 * 24 * time.Hour, PrefixMaxAge: 3 * time.Hour,
+		MinFree: 100, RootMaxTokens: 5000, EvictHalfLife: 0,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), FreeSpace: func(string) (int64, error) { return 1 << 40, nil },
+		Now: func() time.Time { return now.Add(4 * time.Hour) }})
+	if err := s4.Load(); err != nil {
+		t.Fatal(err)
+	}
+	s4.mu.Lock()
+	e := s4.entries[ns+"/"+fp+"/"+key(3)]
+	if e == nil {
+		s4.mu.Unlock()
+		t.Fatal("the deepest surviving checkpoint must be indexed in entries after the restart")
+	}
+	if len(e.Chain) != 3 {
+		s4.mu.Unlock()
+		t.Errorf("re-rolled chain %v, want the replayed 3 keys", e.Chain)
+	}
+	if kind, dt := s4.entryKind(e), s4.marginalTokens(e); kind != "last_key" || dt != 1000 {
+		s4.mu.Unlock()
+		t.Errorf("re-rolled tip: kind %q, ΔT %d, want last_key 1000", kind, dt)
+	}
+	wantName := e.Name()
+	s4.mu.Unlock()
+	if got, ok := s4.Lookup(ns, fp, []string{key(3)}, 500); !ok || got.Name() != wantName {
+		t.Errorf("Lookup for a 500-token prompt served %v, want the 1,000-token file unfiltered", got.Name())
+	}
+	s4.Prune() // 6 hours old, past the 3-hour prefix TTL: as a last_key file the age pass must not touch it
+	if !exists(dir2, name(3, 1000)) {
+		t.Error("the re-rolled tip died to --prefix-retention-hours; it keeps --retention-days")
+	}
+	assertDiskMatchesStats(t, dir2, s4)
 }
 
 // The evict log line carries the role, tokens, marginal tokens and score for
@@ -1858,8 +1917,8 @@ func TestEvictLogCarriesRoleTokensAndScore(t *testing.T) {
 		t.Fatalf("age evict lines %d, want 1", len(age))
 	}
 	f := age[0]
-	if f["kind"] == nil || f["marginal_tokens"] == nil {
-		t.Errorf("age evict line %v, want kind and marginal_tokens", f)
+	if f["kind"] != nil || f["marginal_tokens"] != nil {
+		t.Errorf("age evict line %v, want no kind and no marginal_tokens: a TTL death is not a score loss", f)
 	}
 	if f["score"] != nil {
 		t.Errorf("age evict line has a score %v, want none", f["score"])
@@ -1925,6 +1984,21 @@ func TestPruneCompactsChains(t *testing.T) {
 	}
 	if len(s2.prefixes) != len(want) {
 		t.Errorf("prefix index after Load %d, want %d", len(s2.prefixes), len(want))
+	}
+	// The deepest surviving checkpoint is a tip, not an alias, after the replay, and its ΔT
+	// is the tokens over its nearest surviving chain ancestor — the key(119) alias, 1118 tokens.
+	s2.mu.Lock()
+	tip := s2.entries[ns+"/"+fp+"/"+key(120)]
+	kind, dt := "", 0
+	if tip != nil {
+		kind, dt = s2.entryKind(tip), s2.marginalTokens(tip)
+	}
+	s2.mu.Unlock()
+	if tip == nil {
+		t.Fatal("the deepest surviving file must be indexed in entries")
+	}
+	if kind != "last_key" || dt != 1 {
+		t.Errorf("compacted tip: kind %q, ΔT %d, want last_key 1 (the key(119) alias is its chain ancestor)", kind, dt)
 	}
 	assertDiskMatchesStats(t, dir, s2)
 }
