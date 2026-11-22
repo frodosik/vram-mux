@@ -13,6 +13,22 @@
 - New flags `--save-min-gap-pct` (`SAVE_MIN_GAP_PCT`, default 3) and `--yield-regrow-tokens` (`YIELD_REGROW_TOKENS`,
   default 1024); negatives are refused at startup. The rollback knob is `--regrow-tokens 0 --save-min-gap-pct 0`
   (chain gate off, exact-key gate tightens to exact match), `--yield-regrow-tokens 0` restores today's yield gate.
+- **Eviction by marginal value**: files go by value, not age. `score = (ΔT / sizeGiB) × role weight × decay` —
+  ΔT is the unique tokens a file adds over its nearest surviving chain ancestor, role weight 10 for the conversation
+  root, 3 for a tip, 1 for a turn-boundary prefix alias, decay `2^(−age / --evict-half-life-hours)`. The victim is
+  re-evaluated after every drop, so thinning a chain doubles its descendants' ΔT: the shared opening and the newest
+  fat tip survive longest, and 2 GiB of 100K-token forks yields to a 1.6 GiB fork point.
+- **Chain tracking**: `Commit` stores a defensive copy of the conversation's keys on the entry, `Load()` replays
+  `chain.jsonl` to restore each surviving line's chain (plus a descendant fallback for prefix entries whose own line
+  was dropped), and `Prune` compacts `chain.jsonl` once ≥ 100 tracked files have dropped.
+- **Split TTL**: the age pass runs first in `Prune()` — a turn-boundary prefix alias expires at
+  `--prefix-retention-hours` (48 h default, `0` = keep `--retention-days`), roots and tips keep `--retention-days`;
+  the size pass follows and evicts by score.
+- New flags `--prefix-retention-hours` (`PREFIX_RETENTION_HOURS`, default 48) and `--evict-half-life-hours`
+  (`EVICT_HALF_LIFE_HOURS`, default 8); negatives are refused at startup.
+- New metric `vram_mux_evicted_marginal_tokens_total{reason,kind}` (`kind` = `root`, `last_key`, `prefix_alias`,
+  `none` for non-score deletions); the `evict` log line carries `kind`, total `tokens`, `marginal_tokens` and the
+  `score` that ranked score evictions.
 - **The project is `vram-mux`** (module `github.com/frodosik/vram-mux`, command and binary `vram-mux`,
   `go install github.com/frodosik/vram-mux/cmd/vram-mux@latest`): the same proxy, named for what it does — multiplexing
   one GPU across engine processes. Flags, env vars, the session-file names `dc-*.session` and the keying salt are
@@ -36,6 +52,8 @@
 
 ### Changed
 
+- **Eviction ranks by marginal value**: `Prune`'s size pass replaces pure LRU with the score ranking above; the
+  oldest file is used only as the tie-break, so a stale prefix alias yields to a fresh tip.
 - **`vram_mux_re_prefill_tokens_total` counts the prompt estimate of a miss** (`len(body) / --body-divisor`), not the
   number of chain keys: on `no_copy` and `restore_failed` it adds the tokens the engine re-reads, and 0 with
   `--body-divisor 0`. Dashboards reading the old series see the corrected, larger numbers.

@@ -4,3 +4,6 @@
 *.out
 
 /.gocache/
+/.gocache-lint/
+/.worktree-pr/
+/chain-wide-save-gating.patch

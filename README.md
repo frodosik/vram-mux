@@ -152,6 +152,8 @@ Every flag also has its UPPERCASE env var; the flag wins.
 | `--session-dir` | `SESSION_DIR` | (empty) | the engine's `slot_save_path`; empty = pass-through only |
 | `--max-gib` | `MAX_GIB` | `40` | total size cap for the files |
 | `--retention-days` | `RETENTION_DAYS` | `7` | delete files unused for this long |
+| `--prefix-retention-hours` | `PREFIX_RETENTION_HOURS` | `48` | delete turn-boundary prefix aliases unused this long; `0` = prefixes keep `--retention-days` like every other file |
+| `--evict-half-life-hours` | `EVICT_HALF_LIFE_HOURS` | `8` | age decay of the eviction ranking: a file's score halves every this many hours; `0` = no decay |
 | `--min-free-mib` | `MIN_FREE_MIB` | `4096` | free space to keep on the session disk |
 | `--min-tokens` | `MIN_TOKENS` | `15000` | don't save shorter conversations |
 | `--park-min-tokens` | `PARK_MIN_TOKENS` | `-1` | engine's `--conversation-cache-min-tokens`; `-1` reads it from Strata |
@@ -194,7 +196,10 @@ On `--metrics-listen`, keep it private:
   `short`, `on_disk`, `covered_chain`, `no_room`, `queue_busy`, `idle_too_long`, `parks`),
   `vram_mux_restores_total`, `vram_mux_saved_bytes_total` / `vram_mux_restored_bytes_total`, the
   `vram_mux_save_seconds` / `vram_mux_restore_seconds` / `vram_mux_swap_seconds` histograms,
-  `vram_mux_evictions_total{reason}` and `vram_mux_evicted_bytes_total{reason}`, `vram_mux_files` and
+  `vram_mux_evictions_total{reason}` and `vram_mux_evicted_bytes_total{reason}`,
+  `vram_mux_evicted_marginal_tokens_total{reason,kind}` (the unique tokens a deleted file added over its nearest
+  surviving chain ancestor; `kind` is `root`, `last_key`, `prefix_alias`, or `none` for non-score deletions),
+  `vram_mux_files` and
   `vram_mux_bytes` (the whole folder the store owns), `vram_mux_max_bytes`, `vram_mux_resident_info{route,model}`
   (1 for the route holding the card), `vram_mux_swaps_total`, `vram_mux_swap_blocked_total{reason}`,
   `vram_mux_reloads_total{route}`, `vram_mux_re_prefill_tokens_total`, `vram_mux_queue_length`.
@@ -205,7 +210,8 @@ On `--metrics-listen`, keep it private:
 
 Logs are structured (`slog`), one `request` line per generation request; saves, restores, skipped saves and evictions get a
 line each — a skipped save logs its `reason`, `trigger` and the gap that decided it: the chain-wide gap, or
-`--regrow-tokens` on an exact-key skip. Prompt and answer text is never logged.
+`--regrow-tokens` on an exact-key skip; an `evict` line carries the file's `kind`, total `tokens` and `marginal_tokens`
+for score evictions, plus the `score` that ranked them. Prompt and answer text is never logged.
 
 ## Limitations
 
