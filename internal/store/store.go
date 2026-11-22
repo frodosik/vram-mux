@@ -473,6 +473,49 @@ func (s *Store) Covered(namespace, fingerprint string, keys []string, tokens int
 	return e != nil && e.Tokens >= tokens
 }
 
+// CoveredChain reports whether a conversation is already on disk at ANY chain
+// key: descending keys from its last key to the root, a file counts when it is
+// indexed for namespace and fingerprint, its token count is at most
+// currentTokens, it is on disk with its indexed size, and currentTokens minus
+// its token count is below maxGap. The engine reuses a restore only when its
+// live count is a prefix of the prompt, so a deeper file can never be read for
+// this conversation: it never covers, and the descent continues past it to the
+// shallower keys. Token counts along the chain are not guaranteed to rise (a
+// loose body estimate can make a shallower key deeper), so the scan checks every
+// key; a candidate is stat'd only when its gap is below maxGap, and a missing
+// or size-changed file is dropped with reason "changed" and the descent
+// continues, so an entry whose file is gone never suppresses a save. maxGap 0
+// disables the gate; Covered stays the exact-key check.
+func (s *Store) CoveredChain(namespace, fingerprint string, keys []string, currentTokens, maxGap int) bool {
+	if len(keys) == 0 || currentTokens <= 0 || maxGap <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(keys) - 1; i >= 0; i-- {
+		id := namespace + "/" + fingerprint + "/" + keys[i]
+		e := s.entries[id]
+		if e == nil {
+			e = s.prefixes[id]
+			if e == nil {
+				continue
+			}
+		}
+		if e.Tokens > currentTokens {
+			continue // deeper than the prompt: the engine cannot reuse it
+		}
+		if currentTokens-e.Tokens >= maxGap {
+			continue // outside the gap: no syscall, keep descending
+		}
+		if info, err := os.Stat(filepath.Join(s.opt.Dir, e.Name())); err != nil || info.Size() != e.Size {
+			s.drop(e, "changed")
+			continue // a file that is gone must not block the save
+		}
+		return true
+	}
+	return false
+}
+
 // Commit indexes the file the engine just saved as FileName(namespace,
 // fingerprint, keys[last], planned), renamed to carry the engine's own token
 // count when that differs. The files of the conversation's earlier turns are
@@ -580,12 +623,22 @@ func (s *Store) appendChain(namespace, fingerprint string, keys []string, e *Ent
 // key. A key with no such file stays empty: the chain never rebuilds an alias
 // to a deeper file. Lines of files that are gone are dropped, and the cleaned
 // index is written back through the same atomic rename. mu held.
+//
+// Load put every file into entries, so a promotion must clear the last-key slot
+// for entries and prefixes to stay disjoint, exactly as Commit does at runtime.
+// Deleting inside the replay is the trap: every line looks up its own last key
+// in entries, and forks sharing one parent key resolve through entries, so a
+// parent deleted mid-loop makes a later line look gone. Phase 1 collects the
+// promotions as it replays; phase 2 deletes each promoted entry from entries
+// once the replay is done, and only when entries still holds that very entry —
+// Load keeps one entry per key, so the promoted entry is that key's entry.
 func (s *Store) rebuildChains() {
 	raw, err := os.ReadFile(s.chainPath())
 	if err != nil {
 		return
 	}
 	var kept []string
+	promoted := map[string]*Entry{}
 	for _, line := range strings.Split(string(raw), "\n") {
 		if line == "" {
 			continue
@@ -606,10 +659,16 @@ func (s *Store) rebuildChains() {
 			if s.prefixes[id] == nil {
 				if pe := s.entries[id]; pe != nil {
 					s.prefixes[id] = pe // the file saved when this key was terminal
+					promoted[id] = pe   // phase 2 clears its last-key slot
 				}
 			}
 		}
 		kept = append(kept, line)
+	}
+	for id, pe := range promoted {
+		if s.entries[id] == pe {
+			delete(s.entries, id) // a turn-boundary alias, not a last-key checkpoint
+		}
 	}
 	if len(kept) > 0 {
 		tmp := filepath.Join(s.opt.Dir, ".chain.jsonl.tmp")

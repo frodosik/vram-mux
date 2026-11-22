@@ -4,6 +4,15 @@
 
 ### Added
 
+- **Chain-wide save gating**: before a save the store checks the whole key chain, not only the last key. A checkpoint
+  indexed for any ancestor key — no deeper than the conversation, on disk at its indexed size, within the trigger's
+  gap — makes the save a `covered_chain` skip: writing 1.6 GB and 1.37 s to dodge ~0.5 s of prefill was the measured
+  waste (795 saves, 1.276 TB, 47-min turnover). The gap is `max(--regrow-tokens, tokens × --save-min-gap-pct / 100)`
+  for switch and idle, `--yield-regrow-tokens` for a yield, which always loses the live slot. The root turn
+  (`--min-tokens/4`) and the compaction root still save; growth at exactly the gap saves.
+- New flags `--save-min-gap-pct` (`SAVE_MIN_GAP_PCT`, default 3) and `--yield-regrow-tokens` (`YIELD_REGROW_TOKENS`,
+  default 1024); negatives are refused at startup. The rollback knob is `--regrow-tokens 0 --save-min-gap-pct 0`
+  (chain gate off, exact-key gate tightens to exact match), `--yield-regrow-tokens 0` restores today's yield gate.
 - **The project is `vram-mux`** (module `github.com/frodosik/vram-mux`, command and binary `vram-mux`,
   `go install github.com/frodosik/vram-mux/cmd/vram-mux@latest`): the same proxy, named for what it does — multiplexing
   one GPU across engine processes. Flags, env vars, the session-file names `dc-*.session` and the keying salt are
@@ -27,6 +36,11 @@
 
 ### Changed
 
+- **`vram_mux_re_prefill_tokens_total` counts the prompt estimate of a miss** (`len(body) / --body-divisor`), not the
+  number of chain keys: on `no_copy` and `restore_failed` it adds the tokens the engine re-reads, and 0 with
+  `--body-divisor 0`. Dashboards reading the old series see the corrected, larger numbers.
+- A skipped save logs `trigger` and `gap` next to `reason`, and `vram_mux_saves_skipped_total` gains the
+  `covered_chain` reason.
 - **The Prometheus namespace is `vram_mux_*`** — `vram_mux_files`, `vram_mux_bytes`, `vram_mux_max_bytes`,
   `vram_mux_requests_total{action}`, `vram_mux_saves_total`, `vram_mux_restores_total`,
   `vram_mux_swaps_total`, `vram_mux_resident_info{route,model}`, `vram_mux_queue_length` and the rest replace the
@@ -74,8 +88,12 @@
 - An oversized generation body is registered as engine-touching at admission (`inflight`/`seq`), the bookkeeping a
   keyed request pays: the idle save of the turn before it finds the card busy and steps out, instead of writing
   behind the request and holding the save lock for its length.
-
 ### Fixed
+
+- **`Load()` keeps entries and prefixes disjoint**: the chain replay promotes an ancestor's entry to a prefix alias and
+  clears its last-key slot after the whole replay, so `Stats()`, the prompt-bound descent and the restart behave the
+  same before and after restart; a chain line naming a removed duplicate drops, its alias points at the surviving
+  entry, and a `Namespace: ""` line aliases only the legacy index until `Adopt` re-keys it.
 
 - **Every file the store tracks is unlinked when it leaves the index.** A conversation saved again past
   `--regrow-tokens` is keyed by the same last chain key with a longer token count, so `Commit` replaced the entry

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1001,4 +1002,289 @@ func TestAdoptCollisionOverTheSameKey(t *testing.T) {
 	if _, ok := s.Lookup(strata, fp, []string{key(1)}, 20000); !ok {
 		t.Error("the adopted file of key(1) is not found")
 	}
+}
+
+func reload(t *testing.T, dir string, maxBytes int64) *Store {
+	t.Helper()
+	s := New(Options{Dir: dir, MaxBytes: maxBytes, MaxAge: 7 * 24 * time.Hour, MinFree: 100,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), FreeSpace: func(string) (int64, error) { return 1 << 40, nil }})
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// The runtime invariant: Commit moves a superseded last-key entry to prefixes,
+// so entries (last-key checkpoints) and prefixes (turn-boundary aliases) never
+// share a key. Load rebuilds prefixes from chain.jsonl and must keep that
+// disjointness, not leave the ancestors in both maps.
+func TestRebuildChainsDisjoint(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	engineSave(t, s, dir, []string{key(1)}, 10000, 100, now)                                    // turn 1, K1 terminal
+	engineSave(t, s, dir, []string{key(1), key(2)}, 14000, 100, now.Add(time.Minute))           // turn 2
+	engineSave(t, s, dir, []string{key(1), key(2), key(3)}, 18000, 100, now.Add(2*time.Minute)) // turn 3
+	engineSave(t, s, dir, []string{key(1), key(2), key(4)}, 16000, 100, now.Add(3*time.Minute)) // fork from turn 2
+	for _, k := range []string{key(1), key(2)} {
+		if s.entries[ns+"/"+fp+"/"+k] != nil {
+			t.Errorf("%s: a superseded ancestor is in entries at runtime", k)
+		}
+	}
+	s2 := reload(t, dir, 1<<30)
+	assertDiskMatchesStats(t, dir, s2)
+	for _, k := range []string{key(1), key(2)} {
+		id := ns + "/" + fp + "/" + k
+		if s2.entries[id] != nil {
+			t.Errorf("%s: a superseded ancestor is a last-key entry after restart", k)
+		}
+		if s2.prefixes[id] == nil {
+			t.Errorf("%s: the turn boundary has no prefix alias after restart", k)
+		}
+	}
+	for _, k := range []string{key(3), key(4)} {
+		id := ns + "/" + fp + "/" + k
+		if s2.entries[id] == nil {
+			t.Errorf("%s: the last-key checkpoint is missing after restart", k)
+		}
+		if s2.prefixes[id] != nil {
+			t.Errorf("%s: a checkpoint is also a prefix alias after restart", k)
+		}
+	}
+}
+
+// Several subagent forks share one parent key, and the parent's own turn line is
+// in the replay too: deleting a promoted parent mid-replay would make a later
+// line look gone. Phase 2 clears the entries slot only after the whole replay.
+func TestSharedParentReplay(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	engineSave(t, s, dir, []string{key(1)}, 10000, 100, now)
+	engineSave(t, s, dir, []string{key(1), key(2)}, 14000, 100, now.Add(time.Minute)) // the shared parent boundary
+	engineSave(t, s, dir, []string{key(1), key(2), key(7)}, 15000, 100, now.Add(2*time.Minute))
+	engineSave(t, s, dir, []string{key(1), key(2), key(8)}, 16000, 100, now.Add(3*time.Minute))
+	engineSave(t, s, dir, []string{key(1), key(2), key(9)}, 17000, 100, now.Add(4*time.Minute))
+	s2 := reload(t, dir, 1<<30)
+	assertDiskMatchesStats(t, dir, s2)
+	if s2.entries[ns+"/"+fp+"/"+key(2)] != nil {
+		t.Error("the shared parent is a last-key entry after restart")
+	}
+	if s2.prefixes[ns+"/"+fp+"/"+key(2)] == nil {
+		t.Error("the shared parent boundary has no prefix alias after restart")
+	}
+	// Every line resolved: the parent's own turn is covered by its boundary file,
+	// and a new fork behind the parent finds it.
+	if !s2.Covered(ns, fp, []string{key(1), key(2)}, 14000) {
+		t.Error("the parent's own turn is not covered after restart")
+	}
+	if e, ok := s2.Lookup(ns, fp, []string{key(1), key(2), key(10)}, 14000); !ok || e.Name() != name(2, 14000) {
+		t.Errorf("a fork behind the parent: %+v %v, want %s", e, ok, name(2, 14000))
+	}
+}
+
+// The same folder answers the same questions before and after restart.
+func TestRestartParityIndex(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	engineSave(t, s, dir, []string{key(1)}, 3300, 100, now)
+	engineSave(t, s, dir, []string{key(1), key(2)}, 20000, 200, now.Add(time.Minute))
+	engineSave(t, s, dir, []string{key(1), key(2), key(3)}, 30000, 300, now.Add(2*time.Minute))
+	s2 := reload(t, dir, 1<<30)
+	// Lookup parity: a fork behind each boundary finds the same file on both.
+	for _, tr := range []struct {
+		keys   []string
+		tokens int
+		want   string
+	}{
+		{[]string{key(1), key(9)}, 3300, name(1, 3300)},
+		{[]string{key(1), key(2), key(9)}, 20000, name(2, 20000)},
+	} {
+		if e, ok := s.Lookup(ns, fp, tr.keys, tr.tokens); !ok || e.Name() != tr.want {
+			t.Errorf("before restart: %+v %v, want %s", e, ok, tr.want)
+		}
+		if e, ok := s2.Lookup(ns, fp, tr.keys, tr.tokens); !ok || e.Name() != tr.want {
+			t.Errorf("after restart: %+v %v, want %s", e, ok, tr.want)
+		}
+	}
+	// Touch parity: touching the root alias finds the same entry on both.
+	root, ok := s2.Lookup(ns, fp, []string{key(1)}, 3300)
+	if !ok {
+		t.Fatal("the root alias is not found after restart")
+	}
+	s2.Touch(root)
+	if e := s2.prefixes[ns+"/"+fp+"/"+key(1)]; e == nil || e.Name() != root.Name() {
+		t.Error("Touch did not resolve to the root alias")
+	}
+	// AnyFingerprint parity.
+	if s.AnyFingerprint(ns) != fp || s2.AnyFingerprint(ns) != fp {
+		t.Error("AnyFingerprint differs after restart")
+	}
+	// Forget parity: forgetting the root drops the file and its aliases.
+	s2.Forget(root, "test")
+	if exists(dir, name(1, 3300)) {
+		t.Error("Forget left the root file on disk")
+	}
+	assertDiskMatchesStats(t, dir, s2)
+	// Adopt parity: a legacy file is adopted into the namespace.
+	write(t, dir, FileName("", fp, key(5), 15000), 100, now)
+	s3 := reload(t, dir, 1<<30)
+	if n := s3.Adopt(ns, fp); n != 1 {
+		t.Fatalf("Adopt moved %d files, want 1", n)
+	}
+	assertDiskMatchesStats(t, dir, s3)
+	// Prune: a restart under a tiny cap prunes the folder and the disk matches.
+	s4 := reload(t, dir, 250)
+	assertDiskMatchesStats(t, dir, s4)
+	if _, bytes := s4.Stats(); bytes > 250 {
+		t.Errorf("%d bytes after startup under the 250-byte cap", bytes)
+	}
+}
+
+// At runtime a turn-boundary alias and the last-key file can share a key. At
+// startup Load keeps one file per key (the longer), so the boundary file goes as
+// a duplicate and the surviving alias points at the entry of the longer file.
+func TestStartupKeepsBoundaryAliasAfterDuplicateRemoval(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	write(t, dir, name(1, 10000), 100, now)
+	write(t, dir, name(1, 20000), 150, now.Add(time.Minute))
+	write(t, dir, name(3, 25000), 200, now.Add(2*time.Minute))
+	line1, err := json.Marshal(chainLine{Namespace: ns, Fingerprint: fp, Key: key(1), Toks: 10000, Name: name(1, 10000), Keys: []string{key(1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line2, err := json.Marshal(chainLine{Namespace: ns, Fingerprint: fp, Key: key(3), Toks: 25000, Name: name(3, 25000), Keys: []string{key(1), key(2), key(3)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.chainPath(), []byte(string(line1)+"\n"+string(line2)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if exists(dir, name(1, 10000)) {
+		t.Error("the shorter duplicate survived startup")
+	}
+	id1 := ns + "/" + fp + "/" + key(1)
+	if s.entries[id1] != nil {
+		t.Error("the surviving key(1) file is a last-key entry after startup")
+	}
+	if s.prefixes[id1] == nil {
+		t.Error("key(1) has no boundary alias after startup")
+	}
+	assertDiskMatchesStats(t, dir, s)
+	// The prompt bound applies to the surviving alias.
+	if _, ok := s.Lookup(ns, fp, []string{key(1), key(4)}, 12000); ok {
+		t.Error("a 12,000-token prompt restored the 20,000-token alias")
+	}
+	if e, ok := s.Lookup(ns, fp, []string{key(1), key(4)}, 25000); !ok || e.Name() != name(1, 20000) {
+		t.Errorf("a 25,000-token prompt: %+v %v, want the surviving key(1) file", e, ok)
+	}
+}
+
+// A chain line with an empty namespace aliases the legacy index only; Adopt
+// re-keys the alias when the legacy file moves into a namespace.
+func TestLegacyChainLineAliasesOnlyLegacyIndex(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	legacy := FileName("", fp, key(5), 15000)
+	write(t, dir, legacy, 100, now)
+	write(t, dir, FileName("", fp, key(6), 25000), 150, now.Add(time.Minute))
+	line, err := json.Marshal(chainLine{Namespace: "", Fingerprint: fp, Key: key(6), Toks: 25000,
+		Name: FileName("", fp, key(6), 25000), Keys: []string{key(5), key(6)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.chainPath(), []byte(string(line)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if s.prefixes[ns+"/"+fp+"/"+key(5)] != nil {
+		t.Error("the legacy line aliased the namespaced index")
+	}
+	if s.prefixes["/"+fp+"/"+key(5)] == nil {
+		t.Error("the legacy line did not alias the legacy index")
+	}
+	s.Adopt(ns, fp)
+	if e := s.prefixes[ns+"/"+fp+"/"+key(5)]; e == nil || e.Name() != FileName(ns, fp, key(5), 15000) {
+		t.Error("the legacy alias was not re-keyed by Adopt")
+	}
+	assertDiskMatchesStats(t, dir, s)
+}
+
+// The chain-wide coverage gate: an ancestor checkpoint on disk, no deeper than
+// the conversation, within the gap, covers; everything else does not, and an
+// entry whose file is gone never blocks a save.
+func TestCoveredChain(t *testing.T) {
+	s, dir, evicted := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	// A chain whose root file is deeper than its parent: the scan must ignore the
+	// root and cover through the parent (non-monotonic token counts).
+	engineSave(t, s, dir, []string{key(1)}, 116000, 300, now)
+	parent := []string{key(1)}
+	for i := 2; i <= 100; i++ {
+		parent = append(parent, key(i))
+	}
+	engineSave(t, s, dir, parent, 100000, 300, now.Add(time.Minute))
+	child := append(append([]string(nil), parent...), key(101))
+	// An in-gap ancestor covers.
+	if !s.CoveredChain(ns, fp, child, 100800, 4096) {
+		t.Error("the 800-token child is not covered by the 100,000-token parent")
+	}
+	// Beyond the gap: not covered.
+	grown := append(append([]string(nil), child...), key(102))
+	if s.CoveredChain(ns, fp, grown, 105000, 4096) {
+		t.Error("the 5,000-token growth is covered; it must be saved")
+	}
+	// Exactly at the gap: not covered (the rule is < maxGap).
+	if s.CoveredChain(ns, fp, grown, 104096, 4096) {
+		t.Error("growth == maxGap is covered; the save must run")
+	}
+	// A deeper ancestor never covers a shorter conversation.
+	short := []string{key(1), key(201)}
+	if s.CoveredChain(ns, fp, short, 20000, 4096) {
+		t.Error("the 116,000-token root covers a 20,000-token conversation")
+	}
+	// Guards.
+	if s.CoveredChain(ns, fp, nil, 1000, 4096) || s.CoveredChain(ns, fp, child, 0, 4096) || s.CoveredChain(ns, fp, child, 100800, 0) {
+		t.Error("guards: empty keys, zero tokens, zero gap must not cover")
+	}
+	// Namespace and fingerprint isolation.
+	if s.CoveredChain("other", fp, child, 100800, 4096) || s.CoveredChain(ns, "ffffffffffff", child, 100800, 4096) {
+		t.Error("isolation: coverage counted a file of another namespace or fingerprint")
+	}
+	// Non-monotonic chain: the shallower key holds the in-gap candidate.
+	engineSave(t, s, dir, []string{key(200)}, 100400, 300, now.Add(2*time.Minute))
+	engineSave(t, s, dir, []string{key(200), key(201)}, 105000, 300, now.Add(3*time.Minute))
+	if !s.CoveredChain(ns, fp, []string{key(200), key(201), key(202)}, 100800, 4096) {
+		t.Error("the shallower in-gap file must cover")
+	}
+	// A file whose size differs from its indexed size: the entry drops with
+	// reason "changed", the file is unlinked, the descent continues, and the
+	// save must run.
+	write(t, dir, name(200, 100400), 400, now)
+	if s.CoveredChain(ns, fp, []string{key(200), key(201), key(202)}, 100800, 4096) {
+		t.Error("the size-changed file covers")
+	}
+	if s.entries[ns+"/"+fp+"/"+key(200)] != nil || s.prefixes[ns+"/"+fp+"/"+key(200)] != nil {
+		t.Error("the size-changed entry is still indexed")
+	}
+	assertDiskMatchesStats(t, dir, s)
+	// A file that is gone never blocks the save: the entry drops and the
+	// descent continues past it.
+	if err := os.Remove(filepath.Join(dir, name(100, 100000))); err != nil {
+		t.Fatal(err)
+	}
+	if s.CoveredChain(ns, fp, child, 100800, 4096) {
+		t.Error("the deleted parent file covers")
+	}
+	if s.entries[ns+"/"+fp+"/"+key(100)] != nil || s.prefixes[ns+"/"+fp+"/"+key(100)] != nil {
+		t.Error("the phantom parent entry is still indexed")
+	}
+	if evicted["changed"] != 2 {
+		t.Errorf("evictions %v, want the size-changed and the missing file dropped as changed", evicted)
+	}
+	assertDiskMatchesStats(t, dir, s)
 }
