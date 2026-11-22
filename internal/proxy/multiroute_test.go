@@ -1073,3 +1073,62 @@ func TestClientGoneWhileWaitingIsNotADenial(t *testing.T) {
 		t.Error("the canceled request touched the 27B engine")
 	}
 }
+
+// The yield gate is tested through the production path: the arbiter calls
+// SaveLive at a swap, the tokens come from the engine's live count, and the
+// tighter YieldRegrowTokens is what decides — not the switch floor.
+func TestYieldGateUsesYieldRegrowTokens(t *testing.T) {
+	p, strata, llama, _, url, logs, dir := twoRouteEnvWith(t, envOpts{idle: 0})
+	p.cache.pol.YieldRegrowTokens = 1024
+	strata.Set(1000, 0)
+	if n := postModel(t, url, "flash", withModel("flash", conversation("A", 3))); n == 0 {
+		t.Fatal("flash turn failed")
+	}
+	if n := postModel(t, url, "swift", withModel("swift", conversation("B", 3))); n == 0 {
+		t.Fatal("swift turn failed")
+	}
+	eventually(t, "the first yield save", func() bool {
+		names := filesIn(t, p, "strata/flash", dir)
+		return len(names) == 1 && strings.Contains(names[0], "-1000.session")
+	})
+
+	// The next turn grows the chain by one key, 300 past the file, inside the 1,024 yield gap: the swap-away yields
+	// no save — the 1,000-token ancestor covers the growth.
+	strata.Set(1300, 0)
+	if n := postModel(t, url, "flash", withModel("flash", conversation("A", 4))); n == 0 {
+		t.Fatal("flash turn 2 failed")
+	}
+	if n := postModel(t, url, "swift", withModel("swift", conversation("C", 3))); n == 0 {
+		t.Fatal("swift turn 2 failed")
+	}
+	eventually(t, "the yield skip", func() bool {
+		return strings.Contains(logs.String(), `"reason":"covered_chain"`) && strings.Contains(logs.String(), `"trigger":"yield"`)
+	})
+	if !strings.Contains(logs.String(), `"gap":1024`) {
+		t.Fatalf(`the yield skip does not log the effective 1,024-token yield gap: %s`, logs.String())
+	}
+	names := filesIn(t, p, "strata/flash", dir)
+	if len(names) != 1 || !strings.Contains(names[0], "-1000.session") {
+		t.Errorf("strata files %v, want the 300-token yield skipped at the 1,000-token file", names)
+	}
+
+	// The next turn grows the chain again, 1,800 past the file, past the 1,024 yield gap: the swap-away saves, and
+	// the 1,000-token file survives as the turn-boundary alias.
+	strata.Set(2800, 0)
+	if n := postModel(t, url, "flash", withModel("flash", conversation("A", 5))); n == 0 {
+		t.Fatal("flash turn 3 failed")
+	}
+	if n := postModel(t, url, "swift", withModel("swift", conversation("D", 3))); n == 0 {
+		t.Fatal("swift turn 3 failed")
+	}
+	_ = llama
+	for i := 0; i < 60; i++ {
+		names := filesIn(t, p, "strata/flash", dir)
+		if len(names) == 2 && strings.Contains(strings.Join(names, " "), "-2800.session") &&
+			strings.Contains(strings.Join(names, " "), "-1000.session") {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("the swap-away past the yield gap did not write the 2,800-token file beside the 1,000-token alias")
+}

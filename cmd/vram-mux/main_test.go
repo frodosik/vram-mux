@@ -23,7 +23,8 @@ func TestConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Listen != ":8080" || c.Upstream != "http://127.0.0.1:8081" || c.MaxGiB != 40 || c.RetentionDays != 7 ||
-		c.ParkMinTokens != -1 || c.GPUIndex != -1 || c.Log.Output != "stderr" || !c.Log.Compress {
+		c.ParkMinTokens != -1 || c.GPUIndex != -1 || c.SaveMinGapPct != 3 || c.YieldRegrowTokens != 1024 ||
+		c.Log.Output != "stderr" || !c.Log.Compress {
 		t.Errorf("defaults: %+v", c)
 	}
 	if _, err := parse(nil); err == nil {
@@ -32,13 +33,21 @@ func TestConfig(t *testing.T) {
 
 	t.Setenv("SESSION_DIR", "/var/lib/sessions")
 	t.Setenv("MAX_GIB", "10")
+	t.Setenv("SAVE_MIN_GAP_PCT", "5")
+	t.Setenv("YIELD_REGROW_TOKENS", "777")
 	t.Setenv("LOG_COMPRESS", "false")
-	c, err = parse([]string{"--strata-model", "flash", "--max-gib", "20"})
-	if err != nil || c.SessionDir != "/var/lib/sessions" || c.MaxGiB != 20 || c.Log.Compress {
+	c, err = parse([]string{"--strata-model", "flash", "--max-gib", "20", "--save-min-gap-pct", "8"})
+	if err != nil || c.SessionDir != "/var/lib/sessions" || c.MaxGiB != 20 || c.Log.Compress ||
+		c.SaveMinGapPct != 8 || c.YieldRegrowTokens != 777 {
 		t.Errorf("env, then the flag: %+v %v", c, err)
 	}
+	// The rollback knob: both gaps accept 0 at startup.
+	if c, err := parse([]string{"--strata-model", "flash", "--save-min-gap-pct", "0", "--yield-regrow-tokens", "0"}); err != nil || c.SaveMinGapPct != 0 || c.YieldRegrowTokens != 0 {
+		t.Errorf("gap 0 accepted: %+v %v", c, err)
+	}
 
-	for _, args := range [][]string{{"--retention-days", "0"}, {"--upstream", "127.0.0.1:8081"}, {"--log-output", "syslog"}, {"--nope"}} {
+	for _, args := range [][]string{{"--retention-days", "0"}, {"--upstream", "127.0.0.1:8081"}, {"--log-output", "syslog"}, {"--nope"},
+		{"--save-min-gap-pct", "-1"}, {"--yield-regrow-tokens", "-1"}} {
 		if _, err := parse(args); err == nil {
 			t.Errorf("%v accepted", args)
 		}

@@ -15,10 +15,17 @@ import (
 
 // Policy tunes when the cache saves.
 type Policy struct {
-	MinTokens     int           // save conversations of at least this many tokens
-	ParkMinTokens int           // the engine parks only these; -1 asks the engine
-	RegrowTokens  int           // save again once a conversation has grown this much past its file
-	IdleDelay     time.Duration // quiet time after a turn before it is saved; 0: never
+	MinTokens     int // save conversations of at least this many tokens
+	ParkMinTokens int // the engine parks only these; -1 asks the engine
+	RegrowTokens  int // save again once a conversation has grown this much past its file
+	// SaveMinGapPct: the chain-wide gap for switch and idle is
+	// max(RegrowTokens, tokens * SaveMinGapPct / 100): a floor that scales
+	// gently with context length. 0: base floor only.
+	SaveMinGapPct int
+	// YieldRegrowTokens: the chain-wide gap on a yield, tighter than a switch
+	// because a yield always loses the live slot. 0: exact-key gate only on yield.
+	YieldRegrowTokens int
+	IdleDelay         time.Duration // quiet time after a turn before it is saved; 0: never
 	// MaxIdleSaveTokens: the background idle save is skipped above this. A
 	// 100K-token session writes 1.4 GB in ~110 s, and the save holds the save
 	// lock, so a queued request waits for it. The yield save at a switch writes the
@@ -243,13 +250,18 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 	if c.restarted(r, st) {
 		r.live = nil
 	}
-	// How many tokens the engine holds for the conversation it last served. Strata
-	// says; the llama.cpp router says nothing, so the request body sizes it: a
-	// session save is keyed by the last key and the engine's own count, the
-	// estimate only decides whether a save is worth starting.
+	// The prompt estimate is computed once: it sizes the live count for a router
+	// that reports nothing, bounds Lookup (the engine reuses a restore only when
+	// its live count is a prefix of the prompt), and records the cost of a miss
+	// in re_prefill_tokens_total. A session save is keyed by the last key and the
+	// engine's own count; the estimate only decides what is worth saving.
+	promptEst := 0
+	if c.pol.BodyDivisor > 0 {
+		promptEst = len(body) / c.pol.BodyDivisor
+	}
 	live := st.LiveTokens
-	if live <= 0 && c.pol.BodyDivisor > 0 {
-		live = len(body) / c.pol.BodyDivisor
+	if live <= 0 {
+		live = promptEst
 	}
 	c.mu.Lock()
 	r.liveTokens = live
@@ -302,17 +314,13 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 		// a conversation the engine reads whole. 0 (no estimate, --body-divisor
 		// 0): prefix aliases are skipped. Lookup's exact last-key entry — the
 		// conversation's own turn boundary — passes unfiltered.
-		m := 0
-		if c.pol.BodyDivisor > 0 {
-			m = len(body) / c.pol.BodyDivisor
-		}
-		file, onDisk = c.files.Lookup(r.ns, fp, keys, m)
+		file, onDisk = c.files.Lookup(r.ns, fp, keys, promptEst)
 	}
 	if r.live != nil {
 		t.prev, t.tokens = r.live, live
 		t.prevParks = c.willPark(live, en, r)
 		if t.prevParks && !onDisk {
-			c.skip("parks", live)
+			c.skip("parks", live, "switch", 0)
 		} else {
 			c.save(ctx, r, fp, r.live, live, live, "switch")
 		}
@@ -322,13 +330,13 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 		t.action, t.reason = actRAM, "parked"
 	case !onDisk:
 		t.action, t.reason = actMiss, "no_copy"
-		c.m.prefill(len(keys)) // nothing to restore: the engine reads the whole prompt
+		c.m.prefill(promptEst) // nothing to restore: the engine reads the whole prompt
 	case c.restore(ctx, r, file, t):
 		t.action, t.reason = actDisk, "restored"
 		t.prevParks = false // a restore drops the outgoing conversation
 	default:
 		t.action, t.reason = actMiss, "restore_failed"
-		c.m.prefill(len(keys))
+		c.m.prefill(promptEst)
 	}
 	return t
 }
@@ -453,9 +461,11 @@ func (c *cache) willPark(tokens int, en engine.CacheInfo, _ *route) bool {
 	return err == nil && est+en.MinFreeMiB<<20 <= avail+en.ParkedBytes
 }
 
-func (c *cache) skip(reason string, tokens int) {
+// skip records a save not made: the reason, the trigger that asked for the
+// save, and the effective chain-wide gap the gate used (0 where no gap applies).
+func (c *cache) skip(reason string, tokens int, trigger string, gap int) {
 	c.m.skipped.WithLabelValues(reason).Inc()
-	c.log.Info("save skipped", "reason", reason, "tokens", tokens)
+	c.log.Info("save skipped", "reason", reason, "trigger", trigger, "gap", gap, "tokens", tokens)
 }
 
 // save writes the live conversation to disk unless it is short, already on disk
@@ -472,6 +482,16 @@ func (c *cache) save(ctx context.Context, r *route, fp string, live []string, to
 	if ownTokens <= 0 {
 		ownTokens = tokens
 	}
+	// The chain-wide gap is per trigger: switch/idle/other share the base floor
+	// that scales gently with context length; a yield always loses the live slot,
+	// so its gate is tighter, and 0 means the exact-key gate is the only gate.
+	maxGap := c.pol.RegrowTokens
+	if g := tokens * c.pol.SaveMinGapPct / 100; g > maxGap {
+		maxGap = g
+	}
+	if trigger == "yield" {
+		maxGap = c.pol.YieldRegrowTokens
+	}
 	switch {
 	// The first turn boundary — one or two chain keys — is saved below MinTokens
 	// when it carries real content (a quarter of MinTokens): its file is the
@@ -482,10 +502,17 @@ func (c *cache) save(ctx context.Context, r *route, fp string, live []string, to
 	// the route's bytes-per-token: the guard below learns the estimate only from
 	// saves of at least MinTokens.
 	case ownTokens < c.pol.MinTokens && (len(live) > 2 || ownTokens < c.pol.MinTokens/4):
-		c.skip("short", ownTokens)
+		c.skip("short", ownTokens, trigger, 0) // the token floor fired, not a gap
 		return
 	case c.files.Covered(r.ns, fp, live, tokens-c.pol.RegrowTokens):
-		c.skip("on_disk", tokens)
+		c.skip("on_disk", tokens, trigger, c.pol.RegrowTokens) // the exact-key window decided
+		return
+	// The chain-wide gate: an ancestor checkpoint on disk, no deeper than this
+	// conversation, within the trigger's gap. Re-prefilling that gap costs far
+	// less than writing the whole snapshot, which is the write amplification the
+	// store measured (1.6 GB and 1.37 s to avoid ~0.5 s of prefill).
+	case maxGap > 0 && c.files.CoveredChain(r.ns, fp, live, tokens, maxGap):
+		c.skip("covered_chain", tokens, trigger, maxGap)
 		return
 	}
 	c.mu.Lock()
@@ -501,7 +528,7 @@ func (c *cache) save(ctx context.Context, r *route, fp string, live []string, to
 		bpt = 32 << 10
 	}
 	if !c.files.Reserve(int64(tokens) * bpt) {
-		c.skip("no_room", tokens)
+		c.skip("no_room", tokens, trigger, maxGap)
 		return
 	}
 	t0 := time.Now()
@@ -660,7 +687,7 @@ func (c *cache) idleSave(seq uint64) {
 		return
 	}
 	if queued > 0 {
-		c.skip("queue_busy", est)
+		c.skip("queue_busy", est, "idle", 0)
 		return
 	}
 	if st, err := r.eng.Status(c.ctx); err == nil && !c.restarted(r, st) {
@@ -676,7 +703,7 @@ func (c *cache) idleSave(seq uint64) {
 			tokens = est
 		}
 		if c.pol.MaxIdleSaveTokens > 0 && tokens > c.pol.MaxIdleSaveTokens {
-			c.skip("idle_too_long", tokens)
+			c.skip("idle_too_long", tokens, "idle", 0)
 			return
 		}
 		c.save(c.ctx, r, fp, live, tokens, own, "idle")

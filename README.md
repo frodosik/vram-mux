@@ -116,6 +116,12 @@ restores that file first — the engine reads only what came after it.
   switch writes the same file in ~4 s.
 - **at a switch / yield**: when the conversation would be lost — a disk restore is about to replace it, the engine would
   refuse to park it, or the arbiter is giving the card to another route.
+- **chain gate**: before any save the store scans the whole key chain, not just the last key: a checkpoint indexed for any
+  ancestor key — no deeper than this conversation, on disk at its indexed size, within the trigger's gap — makes the save
+  a `covered_chain` skip. The gap is `max(--regrow-tokens, tokens × --save-min-gap-pct / 100)` for switch and idle,
+  `--yield-regrow-tokens` for a yield, which always loses the live slot. Re-prefilling the gap costs ~0.5 s; writing the
+  snapshot costs 1.37 s and 1.6 GB. `--save-min-gap-pct 0` keeps the base floor only; `--yield-regrow-tokens 0` leaves
+  the exact-key gate as the only gate on a yield.
 - Turn-1 boundary files are admitted at `--min-tokens/4`, so a 1–2-message spawn can be restored later.
 
 **Admission counts.** A save's size comes from **the engine's own count** — `cache + prompt + predicted` tokens for the
@@ -149,7 +155,9 @@ Every flag also has its UPPERCASE env var; the flag wins.
 | `--min-free-mib` | `MIN_FREE_MIB` | `4096` | free space to keep on the session disk |
 | `--min-tokens` | `MIN_TOKENS` | `15000` | don't save shorter conversations |
 | `--park-min-tokens` | `PARK_MIN_TOKENS` | `-1` | engine's `--conversation-cache-min-tokens`; `-1` reads it from Strata |
-| `--regrow-tokens` | `REGROW_TOKENS` | `4096` | save again once a conversation grew this much past its file |
+| `--regrow-tokens` | `REGROW_TOKENS` | `4096` | save again once a conversation grew this much past its file; setting it to `0` tightens the exact-key gate to exact-match |
+| `--save-min-gap-pct` | `SAVE_MIN_GAP_PCT` | `3` | chain-wide gap for switch and idle: `max(--regrow-tokens, tokens × this percent)`; `0` = base floor only |
+| `--yield-regrow-tokens` | `YIELD_REGROW_TOKENS` | `1024` | chain-wide gap on a yield, tighter than a switch; `0` = exact-key gate only on a yield |
 | `--idle-save-s` | `IDLE_SAVE_S` | `3` | quiet seconds after a turn; `0` = save only when a switch would lose it |
 | `--max-idle-save-tokens` | `MAX_IDLE_SAVE_TOKENS` | `32768` | skip a background idle save of a longer conversation; `0` = no cap |
 | `--snapshot-bytes-per-token` | `SNAPSHOT_BYTES_PER_TOKEN` | `65536` | RAM per token of a parked conversation, to predict park refusals |
@@ -182,7 +190,8 @@ On `--metrics-listen`, keep it private:
 
 - `/metrics` — Prometheus text, namespace `vram_mux_*`: `vram_mux_requests_total{action}` (`continue`, `ram`, `disk`,
   `miss`, `busy`, `unkeyed`, `pass`, `error`, `refused`, `denied`), `vram_mux_saves_total`,
-  `vram_mux_saves_by_trigger_total{trigger=idle|switch|yield}`, `vram_mux_saves_skipped_total{reason}`,
+  `vram_mux_saves_by_trigger_total{trigger=idle|switch|yield}`, `vram_mux_saves_skipped_total{reason}` (reason
+  `short`, `on_disk`, `covered_chain`, `no_room`, `queue_busy`, `idle_too_long`, `parks`),
   `vram_mux_restores_total`, `vram_mux_saved_bytes_total` / `vram_mux_restored_bytes_total`, the
   `vram_mux_save_seconds` / `vram_mux_restore_seconds` / `vram_mux_swap_seconds` histograms,
   `vram_mux_evictions_total{reason}` and `vram_mux_evicted_bytes_total{reason}`, `vram_mux_files` and
@@ -195,7 +204,8 @@ On `--metrics-listen`, keep it private:
 - `/health` — the resident's health.
 
 Logs are structured (`slog`), one `request` line per generation request; saves, restores, skipped saves and evictions get a
-line each. Prompt and answer text is never logged.
+line each — a skipped save logs its `reason`, `trigger` and the gap that decided it: the chain-wide gap, or
+`--regrow-tokens` on an exact-key skip. Prompt and answer text is never logged.
 
 ## Limitations
 

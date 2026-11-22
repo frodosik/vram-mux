@@ -69,6 +69,8 @@ type config struct {
 	MinTokens             int     `env:"MIN_TOKENS" default:"15000" help:"Save conversations of at least this many tokens."`
 	ParkMinTokens         int     `env:"PARK_MIN_TOKENS" default:"-1" help:"Strata's --conversation-cache-min-tokens. -1 reads it from Strata."`
 	RegrowTokens          int     `env:"REGROW_TOKENS" default:"4096" help:"Save a conversation again once it has grown this much past its file."`
+	SaveMinGapPct         int     `name:"save-min-gap-pct" env:"SAVE_MIN_GAP_PCT" default:"3" help:"Chain-wide save gap for switch and idle: max(--regrow-tokens, tokens x this percent of the context); an ancestor within the gap skips the save. 0: base floor only."`
+	YieldRegrowTokens     int     `name:"yield-regrow-tokens" env:"YIELD_REGROW_TOKENS" default:"1024" help:"Chain-wide save gap on a yield: a yield always loses the live slot. 0: exact-key gate only on yield."`
 	IdleSaveS             float64 `name:"idle-save-s" env:"IDLE_SAVE_S" default:"3" help:"Quiet seconds after a turn before it is saved. 0: save only when a switch would lose it."`
 	MaxIdleSaveTokens     int     `name:"max-idle-save-tokens" env:"MAX_IDLE_SAVE_TOKENS" default:"32768" help:"Skip a background idle save of a conversation longer than this: a 100K-token session writes 1.4 GB in ~110 s and holds the save lock, so a queued request waits for it. The yield save at a switch writes the same file in ~4 s. 0: no cap."`
 	SnapshotBytesPerToken int64   `env:"SNAPSHOT_BYTES_PER_TOKEN" default:"65536" help:"RAM per token of a parked conversation, to predict when Strata will refuse to park one."`
@@ -110,9 +112,10 @@ func (c *config) Validate() error {
 		return err
 	}
 	if c.MaxGiB <= 0 || c.RetentionDays <= 0 || c.MinTokens < 1 || c.SnapshotBytesPerToken <= 0 || c.MaxBodyMiB < 1 ||
-		c.ShutdownS <= 0 || c.MinFreeMiB < 0 || c.IdleSaveS < 0 || c.MaxIdleSaveTokens < 0 || c.RegrowTokens < 0 || c.Log.MaxSizeMiB < 1 ||
+		c.ShutdownS <= 0 || c.MinFreeMiB < 0 || c.IdleSaveS < 0 || c.MaxIdleSaveTokens < 0 || c.RegrowTokens < 0 ||
+		c.SaveMinGapPct < 0 || c.YieldRegrowTokens < 0 || c.Log.MaxSizeMiB < 1 ||
 		c.VRAMMarginMiB < 0 || c.VRAMPollS <= 0 || c.DrainWaitS <= 0 || c.LoadTimeoutS <= 0 || c.BodyDivisor < 0 || c.MaxResidentStreak < 0 || c.GPUIndex < -1 {
-		return errors.New("sizes, limits and timeouts must be positive (--min-free-mib, --idle-save-s, --regrow-tokens, --max-resident-streak, --vram-margin-mib, --body-divisor and --gpu-index may be -1)")
+		return errors.New("sizes, limits and timeouts must be positive (--min-free-mib, --idle-save-s, --regrow-tokens, --max-resident-streak, --vram-margin-mib, --body-divisor and --gpu-index may be -1; --save-min-gap-pct and --yield-regrow-tokens may be 0)")
 	}
 	if c.StrataModel == "" && len(c.Routes) == 0 {
 		return errors.New("--strata-model is required, or give at least one --route")
@@ -328,6 +331,7 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 	})
 	p := proxy.New(proxy.Options{Arbiter: arb, Store: st, MaxBody: cfg.MaxBodyMiB << 20, Metrics: m, Log: log,
 		Policy: proxy.Policy{MinTokens: cfg.MinTokens, ParkMinTokens: cfg.ParkMinTokens, RegrowTokens: cfg.RegrowTokens,
+			SaveMinGapPct: cfg.SaveMinGapPct, YieldRegrowTokens: cfg.YieldRegrowTokens,
 			IdleDelay: time.Duration(cfg.IdleSaveS * float64(time.Second)), MaxIdleSaveTokens: cfg.MaxIdleSaveTokens,
 			SnapshotBytesPerToken: cfg.SnapshotBytesPerToken, BodyDivisor: cfg.BodyDivisor}})
 
