@@ -676,7 +676,7 @@ func TestRestoreFailure(t *testing.T) {
 	if e.files() != 2 {
 		t.Error("a file Strata had no RAM for was deleted")
 	}
-	e.f.Update(func(f *stratatest.Fake) { f.SlotKind = "invalid" })
+	e.f.Update(func(f *stratatest.Fake) { f.SlotStatus, f.SlotKind = 400, "invalid" }) // a real rejection: a non-zero status
 	e.turn("B", 2)
 	if e.files() != 1 {
 		t.Error("a file Strata rejects was kept")
@@ -1454,12 +1454,14 @@ func TestPrefillCountsThePromptEstimate(t *testing.T) {
 	if !ok {
 		t.Fatal("F is not keyed")
 	}
-	e.p.cache.save(context.Background(), r, r.fp, keysF, 20, 20, "idle") // a file at F/1's last key
+	e.p.cache.save(context.Background(), r, r.fp, keysF[:1], 20, 20, "idle") // a file indexed at the system key
 	before := int(counterTotal(t, e.p.cache.m.registry(), "vram_mux_re_prefill_tokens_total"))
 	// A fork: the chain shares the system key with the saved file, diverges at the
-	// first user message, so it is not in RAM and restores through the prefix alias.
+	// first user message, so it is not in RAM and tries to restore the file at the
+	// shared key. The engine rejects the restore (a rejection needs a non-zero
+	// SlotStatus; SlotKind alone answers 200), so the request is a miss.
 	fork := `{"stream":true,"messages":[{"role":"system","content":"F"},{"role":"user","content":"z0"},{"role":"user","content":"z1"}]}`
-	e.f.Update(func(f *stratatest.Fake) { f.SlotKind = "invalid" }) // the engine rejects the restore
+	e.f.Update(func(f *stratatest.Fake) { f.SlotStatus, f.SlotKind = 400, "invalid" }) // the engine rejects the restore
 	e.f.Set(0, 0)
 	if status, _ := e.post(context.Background(), "/v1/chat/completions", fork); status != 200 {
 		t.Fatal("the fork request did not answer")
