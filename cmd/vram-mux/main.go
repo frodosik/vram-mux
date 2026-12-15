@@ -83,7 +83,7 @@ type config struct {
 	StrataAPIKey  string `name:"strata-api-key" env:"STRATA_API_KEY" help:"Bearer token Strata needs, if any."`
 	StrataNeedMiB int64  `name:"strata-need-mib" env:"STRATA_NEED_MIB" default:"0" help:"VRAM the Strata route must have free to load: its floor, not what it fills (expert-cache auto sizes to the free VRAM it finds). 0: gate on the margin only."`
 
-	Routes []string `name:"route" env:"ROUTES" sep:" " help:"One route per occurrence: dialect|id|model|base|api-key|need-mib. Example: llama|llama/Swift-27B|qwen3.8-swift-1.5-architect|http://127.0.0.1:8001|secret|18000"`
+	Routes []string `name:"route" env:"ROUTES" sep:" " help:"One route per occurrence: dialect|id|model|base|api-key|need-mib. Dialects: strata, llama, citron. Example: llama|llama/Swift-27B|qwen3.8-swift-1.5-architect|http://127.0.0.1:8001|secret|18000"`
 
 	MaxResidentStreak int     `name:"max-resident-streak" env:"MAX_RESIDENT_STREAK" default:"32" help:"Requests of the resident route drained before a waiter may take the card. 0: unbounded."`
 	VRAMMarginMiB     int64   `name:"vram-margin-mib" env:"VRAM_MARGIN_MIB" default:"1024" help:"Bytes that must stay free on the card before a route is loaded."`
@@ -169,8 +169,8 @@ func (c *config) routes() ([]arbiter.Route, error) {
 		if len(f) != 6 {
 			return nil, fmt.Errorf("--route needs dialect|id|model|base|api-key|need-mib, got %q", spec)
 		}
-		if f[0] != "strata" && f[0] != "llama" {
-			return nil, fmt.Errorf("--route dialect must be strata or llama, got %q", f[0])
+		if f[0] != "strata" && f[0] != "llama" && f[0] != "citron" {
+			return nil, fmt.Errorf("--route dialect must be strata, llama or citron, got %q", f[0])
 		}
 		need, err := strconv.ParseInt(f[5], 10, 64)
 		if err != nil || need < 0 {
@@ -204,6 +204,8 @@ func (c *config) routes() ([]arbiter.Route, error) {
 			out[i].Engine = engine.NewStrata(engine.Options{ID: r.ID, Model: r.Model, Base: r.Base, APIKey: r.APIKey, LoadTimeout: load})
 		case "llama":
 			out[i].Engine = engine.NewLlama(engine.Options{ID: r.ID, Model: r.Model, Base: r.Base, APIKey: r.APIKey, LoadTimeout: load})
+		case "citron":
+			out[i].Engine = engine.NewCitron(engine.Options{ID: r.ID, Model: r.Model, Base: r.Base, APIKey: r.APIKey, LoadTimeout: load})
 		}
 	}
 	return out, nil
@@ -327,10 +329,11 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 		// configured. Without --route flags the single route built from --upstream
 		// answers every request, and the proxy logs the model each one asked for.
 		Strict: len(cfg.Routes) > 0,
-		// The Strata route owns the card at startup: a --lazy server takes its model
-		// on the first request, so the arbiter must not load it and must not read the
-		// engine as idle. The strata route is always routes[0].
-		InitialResident: routes[0].ID,
+		// Only a Strata route (the lazy server built from --upstream) owns the card
+		// at startup; it takes its model on the first request, so the arbiter must
+		// not load it and must not read the engine as idle. A route list without
+		// Strata starts with the card idle and loads on the first admitted request.
+		InitialResident: initialResident(routes),
 		Log:             log,
 		Observers:       m,
 	})
@@ -380,4 +383,14 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 	})
 	log.Info("listening", "listen", proxyL.Addr().String(), "upstream", cfg.Upstream, "admin", adminL.Addr().String())
 	return g.Wait()
+}
+
+// initialResident is the route the arbiter treats as holding the card at
+// startup. Only the Strata route is built from --upstream as a lazy server that
+// must not be loaded at boot; every other dialect starts with the card idle.
+func initialResident(routes []arbiter.Route) string {
+	if len(routes) > 0 && routes[0].Dialect == "strata" {
+		return routes[0].ID
+	}
+	return ""
 }

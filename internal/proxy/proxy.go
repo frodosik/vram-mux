@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -110,6 +111,60 @@ func (o observers) Reloaded(route string) {
 	}
 }
 
+// serveModels answers GET /v1/models and GET /v1/models/<id> from the route
+// table instead of forwarding them to the resident engine. A llama.cpp router
+// lists only its own presets, so a client that discovers models through the
+// proxy (Hermes's picker, for example) otherwise never learns about a Citron
+// route or any other engine on the same arbiter.
+func (p *Proxy) serveModels(w http.ResponseWriter, r *http.Request) bool {
+	if p.arb == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) || !strings.HasPrefix(r.URL.Path, "/v1/models") {
+		return false
+	}
+	type card struct {
+		ID      string `json:"id"`
+		Object  string `json:"object"`
+		Created int64  `json:"created"`
+		OwnedBy string `json:"owned_by"`
+	}
+	created := time.Now().Unix()
+	cardOf := func(id string) card {
+		return card{ID: id, Object: "model", Created: created, OwnedBy: "vram-mux"}
+	}
+	if r.URL.Path == "/v1/models" {
+		seen := map[string]bool{}
+		cards := make([]card, 0, len(p.models))
+		for _, route := range p.arb.Routes() {
+			if route.Model == "" || seen[route.Model] {
+				continue
+			}
+			seen[route.Model] = true
+			cards = append(cards, cardOf(route.Model))
+		}
+		writeModelJSON(w, r, http.StatusOK, map[string]any{"object": "list", "data": cards})
+		return true
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/v1/models/")
+	for _, route := range p.arb.Routes() {
+		if route.Model == id {
+			writeModelJSON(w, r, http.StatusOK, cardOf(id))
+			return true
+		}
+	}
+	writeModelJSON(w, r, http.StatusNotFound, map[string]any{"error": map[string]string{
+		"type": "invalid_request_error", "message": "model " + id + " is not served by this arbiter",
+	}})
+	return true
+}
+
+func writeModelJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_ = json.NewEncoder(w).Encode(v)
+}
+
 // reverseProxy forwards to one route's server. The client's Host and Origin are
 // kept so the server's own checks see the client's name; the route's api-key is
 // added, since the arbiter, not the client, picked the server.
@@ -161,6 +216,9 @@ func (p *Proxy) Close(ctx context.Context) error {
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.serveModels(w, r) {
+		return
+	}
 	gen := r.Method == http.MethodPost &&
 		(r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/responses")
 	if !gen {

@@ -49,16 +49,17 @@ const (
 
 // Actions, one per generation request.
 const (
-	actContinue = "continue" // continues the live conversation
-	actRAM      = "ram"      // switches to a conversation parked in RAM
-	actDisk     = "disk"     // switches to a conversation restored from its file
-	actMiss     = "miss"     // switches to a conversation with no copy anywhere
-	actBusy     = "busy"     // other requests in flight: passed through untouched
-	actUnkeyed  = "unkeyed"  // a body the cache can't key
-	actPass     = "pass"     // the engine didn't answer, or the body was too big to look at
-	actRefused  = "refused"  // the model the request named is not one this arbiter serves
-	actDenied   = "denied"   // a served model the card was busy for: 503
-	actError    = "error"    // the cache's own logic failed
+	actContinue    = "continue"    // continues the live conversation
+	actRAM         = "ram"         // switches to a conversation parked in RAM
+	actDisk        = "disk"        // switches to a conversation restored from its file
+	actMiss        = "miss"        // switches to a conversation with no copy anywhere
+	actBusy        = "busy"        // other requests in flight: passed through untouched
+	actUnkeyed     = "unkeyed"     // a body the cache can't key
+	actSessionless = "sessionless" // the engine has no disk session protocol
+	actPass        = "pass"        // the engine didn't answer, or the body was too big to look at
+	actRefused     = "refused"     // the model the request named is not one this arbiter serves
+	actDenied      = "denied"      // a served model the card was busy for: 503
+	actError       = "error"       // the cache's own logic failed
 )
 
 // route is one (backend, model) identity and everything the cache remembers
@@ -240,6 +241,10 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 		return t
 	case !keyed:
 		t.action, t.reason = actUnkeyed, "no_messages"
+		return t
+	}
+	if sl, ok := r.eng.(interface{ Sessionless() bool }); ok && sl.Sessionless() {
+		t.action, t.reason = actSessionless, "no_disk_cache"
 		return t
 	}
 	st, err := r.eng.Status(ctx)

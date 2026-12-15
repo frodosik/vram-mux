@@ -9,7 +9,7 @@ architect/auditor on `llama-server` — normally pays for every model switch and
 **What vram-mux does.** A drop-in reverse proxy that multiplexes one GPU across engine processes: **resident-drain
 scheduling** (kills model ping-pong), a **hardware free-VRAM gate** (AMD `amdgpu` sysfs + NVIDIA `nvidia-smi`), and
 **prefix-indexed NVMe KV session save/restore** — turning a 2-minute re-prefill into an **84–389 ms** disk restore.
-Clients change nothing: point them at the proxy. Strict mode is on: a request must name a model the mux serves, and a model
+Clients change nothing: point them at the proxy. `GET /v1/models` lists every configured route's client model id, so model pickers discover each engine on the card. Strict mode is on: a request must name a model the mux serves, and a model
 it does not serve gets 404 — never an answer from the route that happens to hold the card. Check `model=` next to `route=`
 in `/requests`.
 
@@ -49,7 +49,7 @@ A route handoff (drain + gate + load) costs ~4 s typical, 8–24 s worst. `examp
 
 - **Multi-engine.** `llama-swap` swaps models inside one llama.cpp server. `vram-mux` multiplexes *separate engine
   processes* — Strata and `llama-server` in the same box — each route with its own base URL, api key, VRAM floor and
-  dialect (`strata` and `llama`), and the arbiter owns every load: it never wakes an engine by sending it a request.
+  dialect (`strata`, `llama` and `citron`), and the arbiter owns every load: it never wakes an engine by sending it a request. A `citron` route uses the same disk session protocol, so its conversations survive a swap.
 - **KV slots survive unloads, across forks.** Conversations are written to NVMe keyed by the hash chain of their messages,
   with a prefix index over turn boundaries, so a `subagent_fork`, a return to an older turn, or a return after a full model
   swap restores the engine's cache — 84–389 ms instead of a 7–120 s re-prefill.
@@ -172,7 +172,7 @@ Every flag also has its UPPERCASE env var; the flag wins.
 | `--strata-model` | `STRATA_MODEL` | (empty) | the model the Strata route answers for; required with a Strata route |
 | `--strata-api-key` | `STRATA_API_KEY` | (empty) | bearer token, plain or `file:PATH` so it never appears in `ps` |
 | `--strata-need-mib` | `STRATA_NEED_MIB` | `0` | VRAM the Strata route needs to load: its floor, not what it fills; `0` = gate on margin only |
-| `--route` | `ROUTES` | (empty) | one per occurrence: `dialect\|id\|model\|base\|api-key\|need-mib`; dialects `strata` and `llama`. `ROUTES` is space-separated, so one systemd `Environment=` line carries several routes (a comma inside a spec is one value) |
+| `--route` | `ROUTES` | (empty) | one per occurrence: `dialect\|id\|model\|base\|api-key\|need-mib`; dialects `strata`, `llama` and `citron`. `ROUTES` is space-separated, so one systemd `Environment=` line carries several routes (a comma inside a spec is one value) |
 | `--max-resident-streak` | `MAX_RESIDENT_STREAK` | `32` | resident requests drained before a waiter takes the card; `0` = unbounded |
 | `--vram-margin-mib` | `VRAM_MARGIN_MIB` | `1024` | free VRAM that must remain before a route loads |
 | `--drain-wait-s` | `DRAIN_WAIT_S` | `300` | how long a yield waits for a running turn |
@@ -222,6 +222,7 @@ for score evictions, plus the `score` that ranked them. Prompt and answer text i
 - **One card.** Multi-GPU is not implemented: the arbiter owns one card, all routes share it.
 - **VRAM gate:** amdgpu sysfs (`mem_info_vram_total` / `mem_info_vram_used`), with a nvidia-smi fallback; NVIDIA needs
   `nvidia-smi` installed and `--gpu-index` to pin a card. Strata + llama-server runs on NVIDIA CUDA the same way as on AMD.
+- The `citron` dialect expects `GET /v1/status`, `POST /v1/load`, `POST /v1/unload?wait=N` and `POST /slots/0?action=save|restore` with a basename body. The Citron server must be started with `--slot-save-path` pointing at the same directory as the arbiter's session store. Save/restore uses the server's `n_saved`/`n_written` and `n_restored`/`n_read` fields.
 - Pinned to Strata v0.1.45–v0.1.61 slot APIs: `POST /slots/0?action=save|restore`, `parallel` at 1, `slot_save_path`,
   `/v1/status` and the JSON `/metrics`. A later engine change makes the proxy fail open into a pass-through.
 - A route that reports no token count (llama.cpp) uses the `--body-divisor` estimate for its saves.
