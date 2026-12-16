@@ -49,10 +49,11 @@ func newStore(t *testing.T, maxBytes, free int64) (*Store, string, map[string]in
 }
 
 // diskFiles is the folder as the disk reports it: every regular dc-*.session
-// whose name the store can index, by name and size. chain.jsonl, the engine's
-// temporaries, and files of other programs are not the store's. A dc-*.session
-// whose name the store cannot index is listed in unparseable: Load deletes
-// those, so one surviving means the index never owned it.
+// whose name the store can index, by name, plus its sidecars, by total size.
+// chain.jsonl, the engine's temporaries, and files of other programs are not
+// the store's. A dc-*.session whose name the store cannot index, and a sidecar
+// whose manifest is missing, is listed in unparseable: Load deletes those, so
+// one surviving means the index never owned it.
 func diskFiles(t *testing.T, dir string) (map[string]int64, []string) {
 	t.Helper()
 	ents, err := os.ReadDir(dir)
@@ -61,6 +62,11 @@ func diskFiles(t *testing.T, dir string) (map[string]int64, []string) {
 		return map[string]int64{}, nil
 	}
 	disk, unparseable := map[string]int64{}, []string(nil)
+	type sidecarSet struct {
+		bytes int64
+		names []string
+	}
+	sidecars := map[string]sidecarSet{}
 	for _, d := range ents {
 		name := d.Name()
 		info, err := d.Info()
@@ -68,6 +74,12 @@ func diskFiles(t *testing.T, dir string) (map[string]int64, []string) {
 			continue
 		}
 		if !strings.HasPrefix(name, "dc-") || !strings.HasSuffix(name, ".session") {
+			if base, ok := sidecarBase(name); ok {
+				set := sidecars[base]
+				set.bytes += info.Size()
+				set.names = append(set.names, name)
+				sidecars[base] = set
+			}
 			continue
 		}
 		if _, _, _, m := splitName(name); m == nil {
@@ -76,18 +88,30 @@ func diskFiles(t *testing.T, dir string) (map[string]int64, []string) {
 		}
 		disk[name] = info.Size()
 	}
+	for base, set := range sidecars {
+		if _, ok := disk[base]; !ok {
+			unparseable = append(unparseable, set.names...)
+			continue
+		}
+		disk[base] += set.bytes
+	}
 	return disk, unparseable
+}
+
+// trackedFile is one indexed entry's counted total and its manifest size.
+type trackedFile struct {
+	total, manifest int64
 }
 
 // trackedNames is the index as the store reports it: one entry per file it owns,
 // the last-key entries in entries and the turn-boundary files held by the prefix
 // index, deduped.
-func trackedNames(s *Store) map[string]int64 {
+func trackedNames(s *Store) map[string]trackedFile {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := map[string]int64{}
+	out := map[string]trackedFile{}
 	for _, e := range s.all() {
-		out[e.Name()] = e.Size
+		out[e.Name()] = trackedFile{e.Size, e.manifestSize()}
 	}
 	return out
 }
@@ -110,14 +134,17 @@ func assertDiskMatchesStats(t *testing.T, dir string, s *Store) {
 			t.Errorf("orphan: %s (%d bytes) is on disk and not in the index", name, size)
 		}
 	}
-	for name, size := range index {
+	for name, tf := range index {
 		info, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
 			t.Errorf("%s is in the index and not on disk: %v", name, err)
 			continue
 		}
-		if info.Size() != size {
-			t.Errorf("%s: the index counts %d bytes, disk has %d", name, size, info.Size())
+		if info.Size() != tf.manifest {
+			t.Errorf("%s: manifest is %d bytes, the index counts %d", name, info.Size(), tf.manifest)
+		}
+		if size, ok := disk[name]; !ok || size != tf.total {
+			t.Errorf("%s: the index counts %d bytes, disk has %d", name, tf.total, size)
 		}
 	}
 	var bytes int64
@@ -199,6 +226,126 @@ func TestLoadCleansUp(t *testing.T) {
 	if n, _ := s.Stats(); n != 1 {
 		t.Errorf("%d files indexed, want 1", n)
 	}
+}
+
+func TestLoadAccountsSidecarsAndEvictsThemWithTheSession(t *testing.T) {
+	s, dir, evicted := newStore(t, 300, 1<<40)
+	now := time.Now()
+	old, newer := name(1, 10000), name(2, 10000)
+	for _, f := range []struct {
+		name string
+		used time.Time
+	}{
+		{old, now.Add(-2 * time.Hour)},
+		{old + ".kv", now.Add(-2 * time.Hour)},
+		{old + ".ckpt.8192", now.Add(-2 * time.Hour)},
+		{newer, now.Add(-time.Hour)},
+		{newer + ".kv", now.Add(-time.Hour)},
+		{newer + ".ckpt.8192", now.Add(-time.Hour)},
+	} {
+		write(t, dir, f.name, 100, f.used)
+	}
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	assertDiskMatchesStats(t, dir, s)
+	if n, bytes := s.Stats(); n != 1 || bytes != 300 {
+		t.Errorf("indexed %d entries %d bytes, want 1 entry 300 bytes", n, bytes)
+	}
+	if evicted["size"] != 1 {
+		t.Errorf("evictions %v, want one sidecar-bearing session evicted", evicted)
+	}
+	for _, f := range []string{old, old + ".kv", old + ".ckpt.8192"} {
+		if exists(dir, f) {
+			t.Errorf("evicted session left %s on disk", f)
+		}
+	}
+	for _, f := range []string{newer, newer + ".kv", newer + ".ckpt.8192"} {
+		if !exists(dir, f) {
+			t.Errorf("surviving session lost %s", f)
+		}
+	}
+}
+
+func TestLoadRemovesOrphanSidecars(t *testing.T) {
+	s, dir, evicted := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	live, orphan := name(1, 10000), name(2, 10000)
+	write(t, dir, live, 100, now)
+	write(t, dir, live+".kv", 200, now)
+	write(t, dir, live+".ckpt.8192", 50, now)
+	write(t, dir, orphan+".kv", 200, now)
+	write(t, dir, orphan+".ckpt.8192", 50, now)
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	assertDiskMatchesStats(t, dir, s)
+	if evicted["orphan_sidecar"] != 1 {
+		t.Errorf("evictions %v, want the orphan sidecars removed", evicted)
+	}
+	for _, f := range []string{orphan, orphan + ".kv", orphan + ".ckpt.8192"} {
+		if exists(dir, f) {
+			t.Errorf("orphan %s stayed on disk", f)
+		}
+	}
+	if n, bytes := s.Stats(); n != 1 || bytes != 350 {
+		t.Errorf("indexed %d entries %d bytes, want 1 entry 350 bytes", n, bytes)
+	}
+}
+
+func TestCommitCountsAndRenamesSidecars(t *testing.T) {
+	s, dir, evicted := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	turn := []string{key(1), key(2)}
+	planned := name(2, 30000)
+	write(t, dir, planned, 300, now)
+	write(t, dir, planned+".kv", 700, now.Add(time.Second))
+	write(t, dir, planned+".ckpt.8192", 400, now.Add(2*time.Second))
+	e, err := s.Commit(ns, fp, turn, 30000, 30123)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Tokens != 30123 || e.Name() != name(2, 30123) {
+		t.Fatalf("commit renamed to %s/%d, want %s/30123", e.Name(), e.Tokens, name(2, 30123))
+	}
+	if e.SessionSize != 300 || e.Size != 1400 {
+		t.Errorf("commit counted manifest %d total %d, want 300 and 1400", e.SessionSize, e.Size)
+	}
+	for _, f := range []string{planned, planned + ".kv", planned + ".ckpt.8192"} {
+		if exists(dir, f) {
+			t.Errorf("rename left %s behind", f)
+		}
+	}
+	for _, f := range []string{e.Name(), e.Name() + ".kv", e.Name() + ".ckpt.8192"} {
+		if !exists(dir, f) {
+			t.Errorf("rename lost %s", f)
+		}
+	}
+	assertDiskMatchesStats(t, dir, s)
+	// A later save of the same key supersedes the old entry and every sidecar it
+	// owns; the new manifest and sidecars land at the count the engine reports.
+	planned = name(2, 40000)
+	write(t, dir, planned, 350, now.Add(time.Minute))
+	write(t, dir, planned+".kv", 650, now.Add(time.Minute))
+	e, err = s.Commit(ns, fp, turn, 40000, 30123)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evicted["superseded"] != 1 {
+		t.Errorf("evictions %v, want the superseded sidecar-bearing file dropped", evicted)
+	}
+	if e.Size != 1000 || e.SessionSize != 350 {
+		t.Errorf("superseding save counted manifest %d total %d, want 350 and 1000", e.SessionSize, e.Size)
+	}
+	for _, f := range []string{e.Name(), e.Name() + ".kv"} {
+		if !exists(dir, f) {
+			t.Errorf("superseding save lost %s", f)
+		}
+	}
+	if exists(dir, e.Name()+".ckpt.8192") {
+		t.Error("superseding save kept the old checkpoint sidecar")
+	}
+	assertDiskMatchesStats(t, dir, s)
 }
 
 func TestLoadIndexesLegacyNames(t *testing.T) {

@@ -19,6 +19,14 @@
 // Load indexes it in namespace ""; Adopt moves a legacy file into a namespace
 // when its fingerprint is learned for that route, and renames it on disk.
 //
+// An engine may store a session in sidecar files beside the .session manifest:
+// <name>.kv and <name>.ckpt.<position> (Citron's incremental KV log and turn
+// checkpoints). Those files belong to the session entry: Size is the total of
+// the manifest and its sidecars, SessionSize is the manifest alone (the atomic
+// commit point the engine replaces), and evicting or renaming the entry moves
+// every companion with it. A sidecar whose .session is gone is an orphan and
+// is removed at Load.
+//
 // The index is two-level: entries key a conversation's last key to its newest
 // file, and prefixes key the chain keys of earlier turns to the file saved for
 // that key — the turn boundary. Commit moves a superseded last-key entry into
@@ -85,7 +93,9 @@ type Options struct {
 type Entry struct {
 	Namespace, Fingerprint, Key string
 	Tokens                      int
-	Size                        int64
+	Size                        int64    // the .session manifest plus its sidecars
+	SessionSize                 int64    // the .session manifest alone
+	Sidecars                    []string // basenames of the .kv and .ckpt.* companions
 	Used                        time.Time
 	// Chain is the full key chain of the conversation this file was saved for,
 	// raw message hashes with no namespace prefix, as recorded by Commit and
@@ -106,6 +116,16 @@ func FileName(namespace, fingerprint, key string, tokens int) string {
 
 // Name is the entry's file name.
 func (e *Entry) Name() string { return FileName(e.Namespace, e.Fingerprint, e.Key, e.Tokens) }
+
+// manifestSize is the .session file's size, the value a restore or save
+// replaces atomically. Entry values built by tests without SessionSize fall
+// back to Size.
+func (e *Entry) manifestSize() int64 {
+	if e.SessionSize > 0 {
+		return e.SessionSize
+	}
+	return e.Size
+}
 
 // NamespaceOf is the 12-hex namespace for a route: a sanitized (backend, model)
 // identity, so a route id with punctuation maps to a name-safe, stable prefix.
@@ -170,21 +190,116 @@ func freeSpace(dir string) (int64, error) {
 	return int64(st.Bavail) * st.Bsize, nil
 }
 
+// loadFile is one regular file read from the session folder.
+type loadFile struct {
+	name string
+	size int64
+	used time.Time
+}
+
+// sidecarFileName reports whether name is a companion of the session manifest
+// base: base+".kv" (the engine's KV log) or base+".ckpt.<digits>" (a turn
+// checkpoint). Anything else, including a temporary, is not a sidecar.
+func sidecarFileName(base, name string) bool {
+	rest, ok := strings.CutPrefix(name, base+".")
+	if !ok {
+		return false
+	}
+	if rest == "kv" {
+		return true
+	}
+	rest, ok = strings.CutPrefix(rest, "ckpt.")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// sidecarBase extracts the session manifest name a sidecar belongs to. It
+// accepts only a valid session name, so an unrelated file is never touched.
+func sidecarBase(name string) (string, bool) {
+	i := strings.Index(name, ".session.")
+	if i < 0 {
+		return "", false
+	}
+	base := name[:i+len(".session")]
+	if _, _, _, m := splitName(base); m == nil || !sidecarFileName(base, name) {
+		return "", false
+	}
+	return base, true
+}
+
+// sidecarStats names, sizes and dates the sidecars of one session.
+func sidecarStats(files []loadFile) (names []string, bytes int64, used time.Time) {
+	for _, f := range files {
+		names = append(names, f.name)
+		bytes += f.size
+		if f.used.After(used) {
+			used = f.used
+		}
+	}
+	slices.Sort(names)
+	return names, bytes, used
+}
+
+// scanSidecars reads the current companions of one session manifest from disk.
+func (s *Store) scanSidecars(base string) (names []string, bytes int64, used time.Time) {
+	ents, err := os.ReadDir(s.opt.Dir)
+	if err != nil {
+		return nil, 0, time.Time{}
+	}
+	var files []loadFile
+	for _, d := range ents {
+		name := d.Name()
+		if !sidecarFileName(base, name) {
+			continue
+		}
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		files = append(files, loadFile{name, info.Size(), info.ModTime()})
+	}
+	return sidecarStats(files)
+}
+
 // Load reads the folder: our files into the index, in both name formats; empty
-// files, files in an unknown format and leftover temporaries removed; the chain
-// side index replayed to rebuild the prefix index, torn lines cleaned; then the
-// limits applied.
+// files, files in an unknown format and leftover temporaries removed; every
+// session's sidecars folded into its entry and orphan sidecars removed; the
+// chain side index replayed to rebuild the prefix index, torn lines cleaned;
+// then the limits applied.
 func (s *Store) Load() error {
 	ents, err := os.ReadDir(s.opt.Dir)
 	if err != nil {
 		return err
 	}
+	sidecars := map[string][]loadFile{}
+	for _, d := range ents {
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		name := d.Name()
+		if base, ok := sidecarBase(name); ok {
+			sidecars[base] = append(sidecars[base], loadFile{name, info.Size(), info.ModTime()})
+		}
+	}
 	s.mu.Lock()
 	for _, d := range ents {
 		name := d.Name()
 		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if _, ok := sidecarBase(name); ok {
+			continue // accounted with its manifest below
+		}
 		switch {
-		case err != nil || !info.Mode().IsRegular():
 		case tempRe.MatchString(name) || chainRe.MatchString(name):
 			if s.opt.Now().Sub(info.ModTime()) > time.Hour { // a recent one may still be written
 				s.remove(name, "stale_temporary", info.Size(), EvictEvent{}, 0)
@@ -193,21 +308,32 @@ func (s *Store) Load() error {
 			// not ours
 		default:
 			ns, fp, key, m := splitName(name)
+			sideNames, sideBytes, sideUsed := sidecarStats(sidecars[name])
+			delete(sidecars, name)
 			if m == nil || info.Size() == 0 {
-				s.remove(name, "unreadable", info.Size(), EvictEvent{}, 0) // an older format, or a broken write
+				s.removeEntry(name, sideNames, "unreadable", info.Size()+sideBytes, EvictEvent{}, 0) // an older format, or a broken write
 				continue
 			}
 			tokens, _ := strconv.Atoi(m[len(m)-1])
-			e := &Entry{Namespace: ns, Fingerprint: fp, Key: key, Tokens: tokens, Size: info.Size(), Used: info.ModTime()}
+			used := info.ModTime()
+			if sideUsed.After(used) {
+				used = sideUsed
+			}
+			e := &Entry{Namespace: ns, Fingerprint: fp, Key: key, Tokens: tokens,
+				Size: info.Size() + sideBytes, SessionSize: info.Size(), Sidecars: sideNames, Used: used}
 			if old := s.entries[ns+"/"+fp+"/"+key]; old != nil { // one key, two token counts: keep the longer
 				if old.Tokens >= tokens {
-					s.remove(name, "duplicate", e.Size, EvictEvent{}, 0)
+					s.removeEntry(name, sideNames, "duplicate", e.Size, EvictEvent{}, 0)
 					continue
 				}
 				s.drop(old, "duplicate")
 			}
 			s.entries[ns+"/"+fp+"/"+key] = e
 		}
+	}
+	for base, files := range sidecars {
+		names, bytes, _ := sidecarStats(files)
+		s.removeEntry(base, names, "orphan_sidecar", bytes, EvictEvent{}, 0)
 	}
 	s.rebuildChains()
 	s.mu.Unlock()
@@ -227,15 +353,32 @@ func splitName(name string) (namespace, fingerprint, key string, m []string) {
 	return "", "", "", nil
 }
 
-// remove unlinks a file, logs the evict line, and fires the event. ev carries
+// remove unlinks one file, logs the evict line, and fires the event. ev carries
 // the role and marginal values for score evictions; empty Kind and zero counts
 // for the load-time cleanups and the non-score reasons. mu held.
 func (s *Store) remove(name, why string, size int64, ev EvictEvent, score float64) {
-	if err := os.Remove(filepath.Join(s.opt.Dir, name)); err != nil && !os.IsNotExist(err) {
-		s.opt.Log.Warn("remove file", "file", name, "reason", why, "err", err)
-		return
+	s.removeFiles([]string{name}, name, why, size, ev, score)
+}
+
+// removeEntry unlinks a session manifest and every sidecar it owns, then logs
+// and fires one eviction with their combined size. mu held.
+func (s *Store) removeEntry(primary string, sidecars []string, why string, size int64, ev EvictEvent, score float64) {
+	names := make([]string, 0, 1+len(sidecars))
+	names = append(names, primary)
+	names = append(names, sidecars...)
+	s.removeFiles(names, primary, why, size, ev, score)
+}
+
+// removeFiles unlinks every name, then logs one eviction for the primary. A
+// failed unlink is logged and the remaining files are still attempted; a
+// surviving sidecar is an orphan the next Load removes. mu held.
+func (s *Store) removeFiles(names []string, label, why string, size int64, ev EvictEvent, score float64) {
+	for _, name := range names {
+		if err := os.Remove(filepath.Join(s.opt.Dir, name)); err != nil && !os.IsNotExist(err) {
+			s.opt.Log.Warn("remove file", "file", name, "reason", why, "err", err)
+		}
 	}
-	fields := []any{"file", name, "reason", why, "bytes", size}
+	fields := []any{"file", label, "reason", why, "bytes", size}
 	if ev.Kind != "" {
 		fields = append(fields, "kind", ev.Kind, "tokens", ev.TotalTokens, "marginal_tokens", ev.MarginalTokens)
 		if score > 0 {
@@ -272,7 +415,7 @@ func (s *Store) dropWithMeta(e *Entry, why, kind string, deltaT int, score float
 		}
 	}
 	s.droppedSinceCompact++
-	s.remove(e.Name(), why, e.Size, EvictEvent{Kind: kind, MarginalTokens: deltaT, TotalTokens: e.Tokens, Namespace: e.Namespace}, score)
+	s.removeEntry(e.Name(), e.Sidecars, why, e.Size, EvictEvent{Kind: kind, MarginalTokens: deltaT, TotalTokens: e.Tokens, Namespace: e.Namespace}, score)
 }
 
 // byAge lists the tracked files, least recently used first; mu held.
@@ -612,7 +755,7 @@ func (s *Store) Lookup(namespace, fingerprint string, keys []string, promptToken
 				continue // alias-to-newest: live > the requesting prompt, the engine cannot reuse it
 			}
 		}
-		if info, err := os.Stat(filepath.Join(s.opt.Dir, e.Name())); err != nil || info.Size() != e.Size {
+		if info, err := os.Stat(filepath.Join(s.opt.Dir, e.Name())); err != nil || info.Size() != e.manifestSize() {
 			s.drop(e, "changed")
 			continue
 		}
@@ -677,7 +820,7 @@ func (s *Store) CoveredChain(namespace, fingerprint string, keys []string, curre
 		if currentTokens-e.Tokens >= maxGap {
 			continue // outside the gap: no syscall, keep descending
 		}
-		if info, err := os.Stat(filepath.Join(s.opt.Dir, e.Name())); err != nil || info.Size() != e.Size {
+		if info, err := os.Stat(filepath.Join(s.opt.Dir, e.Name())); err != nil || info.Size() != e.manifestSize() {
 			s.drop(e, "changed")
 			continue // a file that is gone must not block the save
 		}
@@ -704,6 +847,38 @@ func (s *Store) CoveredChain(namespace, fingerprint string, keys []string, curre
 // before the rename buries it — and a file the engine wrote that indexing cannot
 // confirm, whose leftover is removed on the way out. Nothing is left on disk that
 // Stats does not count.
+// moveSessionFiles renames a manifest and its sidecars from one base name to
+// another. Sidecars move first and roll back if the manifest rename fails, so
+// a failed rename leaves the original session whole under its old name.
+func (s *Store) moveSessionFiles(from, to string) error {
+	if from == to {
+		return nil
+	}
+	sides, _, _ := s.scanSidecars(from)
+	type move struct{ from, to string }
+	var moved []move
+	rollback := func() {
+		for i := len(moved) - 1; i >= 0; i-- {
+			_ = os.Rename(filepath.Join(s.opt.Dir, moved[i].to), filepath.Join(s.opt.Dir, moved[i].from))
+		}
+	}
+	for _, name := range sides {
+		newName := to + strings.TrimPrefix(name, from)
+		if err := os.Rename(filepath.Join(s.opt.Dir, name), filepath.Join(s.opt.Dir, newName)); err != nil {
+			s.opt.Log.Warn("rename sidecar", "from", name, "to", newName, "err", err)
+			rollback()
+			return err
+		}
+		moved = append(moved, move{name, newName})
+	}
+	if err := os.Rename(filepath.Join(s.opt.Dir, from), filepath.Join(s.opt.Dir, to)); err != nil {
+		s.opt.Log.Warn("rename session", "from", from, "to", to, "err", err)
+		rollback()
+		return err
+	}
+	return nil
+}
+
 func (s *Store) Commit(namespace, fingerprint string, keys []string, planned, tokens int) (Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -727,8 +902,13 @@ func (s *Store) Commit(namespace, fingerprint string, keys []string, planned, to
 		for _, o := range s.owners(target) {
 			s.drop(o, "superseded")
 		}
+		// Sidecars already at the target name would be mixed with the moved
+		// session; they belong to no tracked entry, so remove them too.
+		if names, bytes, _ := s.scanSidecars(target); len(names) > 0 {
+			s.removeFiles(names, target, "superseded", bytes, EvictEvent{}, 0)
+		}
 		e.Tokens = tokens
-		if err := os.Rename(filepath.Join(s.opt.Dir, plannedName), filepath.Join(s.opt.Dir, e.Name())); err != nil {
+		if err := s.moveSessionFiles(plannedName, e.Name()); err != nil {
 			e.Tokens = planned
 		}
 	}
@@ -737,11 +917,17 @@ func (s *Store) Commit(namespace, fingerprint string, keys []string, planned, to
 		// Nothing to index. The engine's file is then under the planned name: the
 		// leftover of a rename that failed. Unlink it; the caller never hears of it.
 		if e.Name() != plannedName {
-			s.remove(plannedName, "not_indexed", 0, EvictEvent{}, 0)
+			names, bytes, _ := s.scanSidecars(plannedName)
+			s.removeEntry(plannedName, names, "not_indexed", bytes, EvictEvent{}, 0)
 		}
 		return Entry{}, fmt.Errorf("saved file: %w", err)
 	}
-	e.Size, e.Used = info.Size(), info.ModTime()
+	sideNames, sideBytes, sideUsed := s.scanSidecars(e.Name())
+	e.SessionSize, e.Sidecars = info.Size(), sideNames
+	e.Size, e.Used = info.Size()+sideBytes, info.ModTime()
+	if sideUsed.After(e.Used) {
+		e.Used = sideUsed
+	}
 	for _, k := range keys[:len(keys)-1] {
 		pid := namespace + "/" + fingerprint + "/" + k
 		if old := s.entries[pid]; old != nil && old.Name() != e.Name() {
