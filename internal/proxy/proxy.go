@@ -327,6 +327,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// (single-route mode) is visible in the log, not only in the client's label.
 		p.log.Info("request", "path", r.URL.Path, "client", client, "model", model, "route", t.route.id,
 			"action", t.action, "reason", t.reason, "tokens", t.tokens, "prepare_ms", prepared.Milliseconds(),
+			"status_ms", t.statusMs, "save_ms", t.saveMs, "restore_ms", t.restoreMs,
 			"status", sw.status, "client_gone", gone, "ms", time.Since(start).Milliseconds())
 	}()
 	p.proxies[t.route.id].ServeHTTP(sw, r)

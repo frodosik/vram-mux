@@ -116,6 +116,9 @@ type ticket struct {
 	keys           []string
 	prev           []string // the live conversation this request switched away from
 	prevParks      bool
+	// prepare sub-phases, logged on the request line so a slow prepare is
+	// attributed without correlating a second log.
+	statusMs, saveMs, restoreMs int64
 }
 
 // route returns the cache's state for one route id; the proxy needs it to
@@ -247,7 +250,9 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 		t.action, t.reason = actSessionless, "no_disk_cache"
 		return t
 	}
+	st0 := time.Now()
 	st, err := r.eng.Status(ctx)
+	t.statusMs = time.Since(st0).Milliseconds()
 	if err != nil {
 		t.action, t.reason = actPass, "status_"+engine.ErrorKind(err)
 		return t
@@ -327,7 +332,9 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 		if t.prevParks && !onDisk {
 			c.skip("parks", live, "switch", 0)
 		} else {
+			sv0 := time.Now()
 			c.save(ctx, r, fp, r.live, live, live, "switch")
+			t.saveMs = time.Since(sv0).Milliseconds()
 		}
 	}
 	switch {
@@ -600,6 +607,7 @@ func (c *cache) restore(ctx context.Context, r *route, e store.Entry, t *ticket)
 		}
 	}
 	d := time.Since(t0)
+	t.restoreMs = d.Milliseconds()
 	if err != nil {
 		kind := engine.ErrorKind(err)
 		c.m.failures.WithLabelValues("restore", kind).Inc()

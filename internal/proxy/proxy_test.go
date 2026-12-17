@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -538,6 +539,39 @@ func TestColdEngineIsLoadedThenRestored(t *testing.T) {
 		t.Errorf("%d files: a restore on a loaded engine evicted them", e.files())
 	}
 	want(t, "the turn after the restore", e.turn("A", 3), actContinue)
+}
+
+// The request line attributes prepare's cost to its sub-phases, so a slow
+// prepare is explained without correlating a second log.
+func TestRequestLineAttributesPrepareSubPhases(t *testing.T) {
+	e := setup(t, 50*time.Millisecond, 64<<20)
+	e.f.Set(20000, 0)
+	e.turn("A", 1)
+	eventually(t, "A's file", func() bool { return e.files() == 1 })
+	e.f.Take()
+	e.f.Update(func(f *stratatest.Fake) { f.Unloaded, f.Loaded = true, false; f.SlotDelay = 80 * time.Millisecond })
+	want(t, "a cold engine with the file on disk", e.turn("A", 2), actDisk)
+	e.f.Update(func(f *stratatest.Fake) { f.SlotDelay = 0 })
+
+	var line map[string]any
+	for _, l := range strings.Split(e.logs.String(), "\n") {
+		if strings.Contains(l, `"action":"disk"`) {
+			if err := json.Unmarshal([]byte(l), &line); err != nil {
+				t.Fatalf("request line: %v", err)
+			}
+		}
+	}
+	if line == nil {
+		t.Fatal("no request line logged")
+	}
+	if got, _ := line["restore_ms"].(float64); got < 80 {
+		t.Errorf("restore_ms=%v: the 80ms restore delay is not attributed", got)
+	}
+	for _, k := range []string{"status_ms", "save_ms"} {
+		if _, ok := line[k].(float64); !ok {
+			t.Errorf("%s missing from the request line", k)
+		}
+	}
 }
 
 // The arbiter loads a cold engine on admission, so the cache never sees a route
