@@ -118,7 +118,7 @@ type ticket struct {
 	prevParks      bool
 	// prepare sub-phases, logged on the request line so a slow prepare is
 	// attributed without correlating a second log.
-	statusMs, saveMs, restoreMs int64
+	statusMs, saveMs, saveWaitMs, restoreMs int64
 }
 
 // route returns the cache's state for one route id; the proxy needs it to
@@ -283,7 +283,9 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 
 	// A switch. An idle save under way finishes first; the engine would queue this
 	// request behind it anyway.
+	sw0 := time.Now()
 	c.saveMu.Lock()
+	t.saveWaitMs = time.Since(sw0).Milliseconds()
 	defer c.saveMu.Unlock()
 	en, err := c.identity(ctx, r)
 	var fp string

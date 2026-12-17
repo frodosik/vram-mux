@@ -567,7 +567,7 @@ func TestRequestLineAttributesPrepareSubPhases(t *testing.T) {
 	if got, _ := line["restore_ms"].(float64); got < 80 {
 		t.Errorf("restore_ms=%v: the 80ms restore delay is not attributed", got)
 	}
-	for _, k := range []string{"status_ms", "save_ms"} {
+	for _, k := range []string{"status_ms", "save_ms", "save_wait_ms"} {
 		if _, ok := line[k].(float64); !ok {
 			t.Errorf("%s missing from the request line", k)
 		}
