@@ -279,7 +279,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a route that is not resident runs it on an engine whose model is not loaded,
 	// with no yield save of the conversation the card holds, beside the resident's
 	// turn. Admission is the same call for both paths.
+	acqStart := time.Now()
 	rt, rel, err := p.arb.Acquire(r.Context(), model)
+	acquireMs := time.Since(acqStart).Milliseconds()
 	if err != nil {
 		var nr *arbiter.NoRoute
 		if errors.As(err, &nr) {
@@ -328,6 +330,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.log.Info("request", "path", r.URL.Path, "client", client, "model", model, "route", t.route.id,
 			"action", t.action, "reason", t.reason, "tokens", t.tokens, "prepare_ms", prepared.Milliseconds(),
 			"status_ms", t.statusMs, "save_ms", t.saveMs, "save_wait_ms", t.saveWaitMs, "restore_ms", t.restoreMs,
+			"acquire_ms", acquireMs,
 			"status", sw.status, "client_gone", gone, "ms", time.Since(start).Milliseconds())
 	}()
 	p.proxies[t.route.id].ServeHTTP(sw, r)
