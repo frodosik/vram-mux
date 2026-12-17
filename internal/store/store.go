@@ -879,6 +879,8 @@ func (s *Store) moveSessionFiles(from, to string) error {
 	return nil
 }
 
+// Commit indexes a committed session file under the chain's final key,
+// superseding an older entry for the same key, and returns the tracked Entry.
 func (s *Store) Commit(namespace, fingerprint string, keys []string, planned, tokens int) (Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

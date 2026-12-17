@@ -18,7 +18,6 @@ var _ Engine = (*Citron)(nil)
 type citronMock struct {
 	mu           sync.Mutex
 	loaded       bool
-	status       int
 	loadStatus   int
 	unloadStatus int
 	paths        []string

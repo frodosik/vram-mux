@@ -127,8 +127,7 @@ func (c *Citron) Unload(ctx context.Context, wait time.Duration) error {
 		return nil
 	}
 	_, msg := r.refusal()
-	switch r.status {
-	case http.StatusConflict:
+	if r.status == http.StatusConflict {
 		return &SlotError{Status: r.status, Message: fmt.Sprintf("%s: the turn did not drain within %s", msg, wait)}
 	}
 	return &SlotError{Status: r.status, Message: msg}
