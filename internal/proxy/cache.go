@@ -119,6 +119,10 @@ type ticket struct {
 	// prepare sub-phases, logged on the request line so a slow prepare is
 	// attributed without correlating a second log.
 	statusMs, saveMs, saveWaitMs, restoreMs int64
+	// restoreNotFound marks a restore the engine answered 404: the file was
+	// evicted between Lookup and the engine call, so prepare retries once
+	// with whatever the index still owns.
+	restoreNotFound bool
 }
 
 // route returns the cache's state for one route id; the proxy needs it to
@@ -349,6 +353,17 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 		t.action, t.reason = actDisk, "restored"
 		t.prevParks = false // a restore drops the outgoing conversation
 	default:
+		// The engine answered 404: the file was evicted between Lookup and the
+		// engine call. The index no longer owns it (restore forgot it), so one
+		// more Lookup finds the next file the chain still has — an older turn
+		// boundary restores a shorter conversation, better than a full prefill.
+		if t.restoreNotFound {
+			if f2, ok2 := c.files.Lookup(r.ns, fp, keys, promptEst); ok2 && c.restore(ctx, r, f2, t) {
+				t.action, t.reason = actDisk, "restored"
+				t.prevParks = false
+				return t
+			}
+		}
 		t.action, t.reason = actMiss, "restore_failed"
 		c.m.prefill(promptEst)
 	}
@@ -613,6 +628,7 @@ func (c *cache) restore(ctx context.Context, r *route, e store.Entry, t *ticket)
 	if err != nil {
 		kind := engine.ErrorKind(err)
 		c.m.failures.WithLabelValues("restore", kind).Inc()
+		t.restoreNotFound = kind == "not_found"
 		c.log.Warn("restore failed; reading fresh", "route", r.id, "tokens", e.Tokens, "ms", d.Milliseconds(),
 			"reason", kind, "err", err)
 		if kind == "not_found" || kind == "invalid" || kind == "io" { // one it had no RAM for stays

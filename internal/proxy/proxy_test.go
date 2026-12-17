@@ -574,6 +574,57 @@ func TestRequestLineAttributesPrepareSubPhases(t *testing.T) {
 	}
 }
 
+// A 404 from the engine means the file was evicted between Lookup and the
+// engine call: prepare retries once with the next file the index owns, so a
+// race with Prune costs one extra attempt, not a full prefill. The body is big
+// and the token count over the RAM budget so the switch saves to disk (a parked
+// conversation never writes a file) and the prefix aliases pass the estimate
+// filter; a small body would only ever hit the exact last key.
+func TestRestoreNotFoundRetriesTheNextFile(t *testing.T) {
+	e := setup(t, 50*time.Millisecond, 64<<20)
+	big := func(turns int) string {
+		msgs := []string{fmt.Sprintf(`{"role":"system","content":"%s"}`, strings.Repeat("word ", 104000))}
+		for i := 0; i < turns; i++ {
+			if i > 0 {
+				msgs = append(msgs, fmt.Sprintf(`{"role":"assistant","content":"answer-text-%d"}`, i))
+			}
+			msgs = append(msgs, fmt.Sprintf(`{"role":"user","content":"u%d"}`, i))
+		}
+		return `{"stream":true,"messages":[` + strings.Join(msgs, ",") + `]}`
+	}
+	// Tokens grow per turn: a fixed count makes every boundary "covered" by the
+	// first file (gap under RegrowTokens) and no later file is ever saved.
+	e.f.Set(100000, 0) // over the 3.5 GiB RAM budget: switches save to disk, not RAM
+	e.post(context.Background(), "/v1/chat/completions", big(1))
+	eventually(t, "the first file", func() bool { return e.files() >= 1 })
+	e.f.Set(108192, 0)
+	e.post(context.Background(), "/v1/chat/completions", big(2))
+	e.post(context.Background(), "/v1/chat/completions", conversation("B", 1)) // switch: saves A at the u1 boundary
+	eventually(t, "the switch save", func() bool { return e.files() >= 2 })
+	e.f.Set(116384, 0)
+	e.post(context.Background(), "/v1/chat/completions", big(3)) // restores via the u1 alias
+	e.f.Set(124576, 0)
+	e.post(context.Background(), "/v1/chat/completions", big(4))
+	e.post(context.Background(), "/v1/chat/completions", conversation("B", 2)) // switch: saves A at the u3 boundary
+	eventually(t, "the second switch save", func() bool { return e.files() >= 3 })
+	e.f.Take()
+	e.f.Update(func(f *stratatest.Fake) { f.SlotStatus = 404 })
+	if status, _ := e.post(context.Background(), "/v1/chat/completions", big(5)); status != 200 {
+		t.Fatalf("the evicted-file turn: status %d", status)
+	}
+	want(t, "the evicted-file turn", e.last(), "miss")
+	if n := restores(e.f.Take()); n != 2 {
+		lines := strings.Split(strings.TrimSpace(e.logs.String()), "\n")
+		for i := len(lines) - 6; i < len(lines); i++ {
+			if i >= 0 {
+				t.Logf("log: %s", lines[i])
+			}
+		}
+		t.Errorf("%d restore attempts after a 404: want the retry of the next file", n)
+	}
+	e.f.Update(func(f *stratatest.Fake) { f.SlotStatus = 0 })
+}
+
 // The arbiter loads a cold engine on admission, so the cache never sees a route
 // that is resident with nothing loaded: the load is explicit, and the request is
 // forwarded after it.
