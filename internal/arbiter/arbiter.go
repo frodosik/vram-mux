@@ -33,6 +33,14 @@ type Route struct {
 	Namespace string // the store namespace: 12 hex, sanitized from the route id
 	Need      int64  // bytes of VRAM this route needs (weights + KV); 0: gate on margin only
 	Engine    engine.Engine
+	// Slots is how many of this route's requests may be in flight at once. 0 or
+	// 1: the one-request-at-a-time rule. Above 1 the arbiter admits a route's
+	// queued requests together, without a swap between them, when its engine
+	// multiplexes sessions (an Engine reporting Slots() >= the figure); the
+	// engine owns the per-session state, and the proxy's session cache passes
+	// concurrent same-route requests through untouched. Clamped to what the
+	// engine reports at New: an engine that holds one session never runs two.
+	Slots int
 }
 
 // SetObservers installs the observer after construction: the cache is built over
@@ -89,24 +97,27 @@ type Arbiter struct {
 	opt     Options
 	byID    map[string]Route
 	byModel map[string]Route
+	slots   map[string]int // per route: how many requests may be in flight at once
 
 	mu        sync.Mutex
 	cond      *sync.Cond
-	resident  string    // route id, "": the card is idle
-	streak    int       // admissions of the resident since the last swap
-	queued    []*waiter // waiting requests, in arrival order
-	next      int       // the next waiter token
-	busy      bool      // a request is in flight on the card: one at a time
+	resident  string           // route id, "": the card is idle
+	streak    int              // admissions of the resident since the last swap
+	queued    []*waiter        // waiting requests, in arrival order
+	next      int              // the next waiter token
+	busy      bool             // a swap-path request is in flight: one at a time
+	inFlight  map[string]int   // per route: admitted requests running right now
 	vramFails int
 }
 
 // waiter is one queued request. The scheduler marks exactly one of them chosen
 // when the slot is free; the chosen one runs its own swap, then forwards.
 type waiter struct {
-	route  string // route id this request asks for
-	token  int
-	chosen bool
-	err    error
+	route      string // route id this request asks for
+	token      int
+	chosen     bool
+	concurrent bool // admitted while the route already holds requests: no swap, no busy
+	err        error
 }
 
 // Routes is the route list, in the order given: the first is the initial
@@ -140,16 +151,46 @@ func New(opt Options) *Arbiter {
 	if opt.DrainWait <= 0 {
 		opt.DrainWait = 300 * time.Second
 	}
-	a := &Arbiter{opt: opt, byID: map[string]Route{}, byModel: map[string]Route{}}
+	a := &Arbiter{opt: opt, byID: map[string]Route{}, byModel: map[string]Route{},
+		slots: map[string]int{}, inFlight: map[string]int{}}
 	a.cond = sync.NewCond(&a.mu)
 	for _, r := range opt.Routes {
 		a.byID[r.ID] = r
 		a.byModel[r.Model] = r
+		a.slots[r.ID] = a.effectiveSlots(r)
 	}
 	if _, ok := a.byID[opt.InitialResident]; ok {
 		a.resident = opt.InitialResident
 	}
 	return a
+}
+
+// multiplexer is the engine-side half of Route.Slots: an engine that holds
+// several sessions at once reports how many. An engine without the method holds
+// one, and a route asking for more is clamped to one.
+type multiplexer interface{ Slots() int }
+
+// effectiveSlots is the concurrency a route really gets: the smaller of what the
+// route asks and what its engine multiplexes, never below one. A route that asks
+// for more than its engine holds is clamped, and says so: the figure is a
+// configuration, and a silent clamp would hide a wrong one.
+func (a *Arbiter) effectiveSlots(r Route) int {
+	want := r.Slots
+	if want < 1 {
+		return 1
+	}
+	have := 1
+	if m, ok := r.Engine.(multiplexer); ok {
+		if n := m.Slots(); n > have {
+			have = n
+		}
+	}
+	if want > have {
+		a.log().Warn("route slots clamped to what the engine holds",
+			"route", r.ID, "asked", want, "held", have)
+		return have
+	}
+	return want
 }
 
 // RouteOf resolves the route a control call belongs to: the resident, and the first
@@ -249,6 +290,34 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 			a.cond.Broadcast()
 			return Route{}, nil, ctx.Err()
 		}
+		// A resident route with spare capacity admits its queued requests
+		// together: no swap is paid and the card is not marked busy, the engine
+		// multiplexes the sessions. The streak cap still applies, so a resident
+		// stream cannot starve a route that wants the card, and a running
+		// pick-path request blocks the branch: it may carry a swap, which would
+		// unload under the concurrent sessions.
+		if !a.busy && a.slots[w.route] > 1 && w.route == a.resident &&
+			a.inFlight[w.route] < a.slots[w.route] &&
+			!(a.opt.MaxResidentStreak > 0 && a.streak >= a.opt.MaxResidentStreak) {
+			a.unqueue(w)
+			a.inFlight[w.route]++
+			a.streak++
+			a.observe()
+			a.cond.Broadcast()
+			if w.err = a.ensureLoaded(ctx, r); w.err != nil {
+				a.inFlight[w.route]--
+				a.observe()
+				a.cond.Broadcast()
+				return Route{}, nil, w.err
+			}
+			release := func() {
+				a.mu.Lock()
+				a.inFlight[w.route]--
+				a.cond.Broadcast()
+				a.mu.Unlock()
+			}
+			return r, release, nil
+		}
 		if !a.busy {
 			a.pick()
 		}
@@ -276,6 +345,7 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 	}
 	a.unqueue(w)
 	a.busy = true
+	a.inFlight[w.route]++
 	if a.resident == r.ID {
 		a.streak++
 	}
@@ -283,6 +353,7 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 	release := func() {
 		a.mu.Lock()
 		a.busy = false
+		a.inFlight[w.route]--
 		a.cond.Broadcast()
 		a.mu.Unlock()
 	}
@@ -291,37 +362,42 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 
 // pick marks the waiter that runs next. The resident's queued turns go first, so
 // the card does not oscillate; once the resident's streak reaches the cap, the
-// first waiter that wants another route is chosen, so a route cannot starve.
-// Call with mu held and the slot free.
+// first waiter that wants another route is chosen, so a route cannot starve. A
+// route at its slot count is skipped: its waiters stay for a release. With one
+// slot per route the capacity check never fires while busy blocks a second pick,
+// so the one-at-a-time rule is unchanged. Call with mu held and the slot free.
 func (a *Arbiter) pick() *waiter {
 	if len(a.queued) == 0 {
 		return nil
 	}
 	capped := a.opt.MaxResidentStreak > 0 && a.streak >= a.opt.MaxResidentStreak
-	winner := a.queued[0]
+	room := func(w *waiter) bool { return a.inFlight[w.route] < a.slots[w.route] }
+	choose := func(w *waiter) *waiter {
+		// Claim the slot here: the chosen request has not taken it yet, and a second
+		// pick must not mark another waiter in the same moment.
+		w.chosen = true
+		a.busy = true
+		// Wake everyone: the picker is often not the winner (an early waiter runs the
+		// scheduler and goes back to sleep), so the chosen request has to be woken
+		// too, or it parks in cond.Wait forever.
+		a.cond.Broadcast()
+		return w
+	}
 	if a.resident != "" && !capped {
 		for _, w := range a.queued {
-			if w.route == a.resident {
-				winner = w
-				break
+			if w.route == a.resident && room(w) {
+				return choose(w)
 			}
 		}
 	}
+	// The resident has nothing eligible, the card is idle, or the streak is
+	// capped: the first waiter that wants another route, as before.
 	for _, w := range a.queued {
-		if w.route != a.resident && (a.resident == "" || capped) {
-			winner = w
-			break
+		if w.route != a.resident && room(w) {
+			return choose(w)
 		}
 	}
-	// Claim the slot here: the chosen request has not taken it yet, and a second
-	// pick must not mark another waiter in the same moment.
-	winner.chosen = true
-	a.busy = true
-	// Wake everyone: the picker is often not the winner (an early waiter runs the
-	// scheduler and goes back to sleep), so the chosen request has to be woken
-	// too, or it parks in cond.Wait forever.
-	a.cond.Broadcast()
-	return winner
+	return nil
 }
 
 // ensureLoaded loads the resident route's model when the engine says it is not

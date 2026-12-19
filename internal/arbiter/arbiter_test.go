@@ -46,7 +46,12 @@ type fakeEngine struct {
 	unloadErr   error
 	saveTokens  int
 	restoreToke int
+	slots       int // sessions multiplexed; 0: the engine holds none reported
 }
+
+// Slots makes fakeEngine a multiplexer: a test sets slots to give the route
+// concurrency, and leaves it 0 to test the clamp to one.
+func (f *fakeEngine) Slots() int { return f.slots }
 
 // loads counts the load calls the card recorded.
 func loads(calls []string) (n int) {
@@ -473,4 +478,77 @@ func TestIntraRouterSwapUnloadsOldModel(t *testing.T) {
 		}
 	}
 	r.release()
+}
+
+// A route whose engine multiplexes sessions admits its requests together: the
+// second is admitted while the first is still in flight, no swap is paid, and
+// the third waits for a release.
+func TestConcurrentAdmissionUpToSlots(t *testing.T) {
+	c := &card{free: 20 << 30}
+	a := &fakeEngine{id: "strata/flash", model: "flash", card: c, slots: 2}
+	a.loaded = true
+	ar := New(Options{
+		Routes: []Route{
+			{ID: a.id, Model: a.model, Namespace: "aaaaaaaaaaaa", Engine: a, Slots: 2},
+		},
+		MaxResidentStreak: 32,
+		DrainWait:         300 * time.Second,
+		LoadTimeout:       30 * time.Second,
+		VRAMMargin:        1 << 30,
+		VRAMFree:          c.freeBytes,
+		PollInterval:      10 * time.Millisecond,
+		Log:               slog.New(slog.NewJSONHandler(quietWriter{}, nil)),
+		InitialResident:   a.id,
+	})
+	if got := ar.slots[a.id]; got != 2 {
+		t.Fatalf("slots %d, want 2", got)
+	}
+	first := do(context.Background(), ar, "flash")
+	if m := admittedAt(t, first); m != "flash" {
+		t.Fatalf("admitted %s", m)
+	}
+	second := do(context.Background(), ar, "flash")
+	if m := admittedAt(t, second); m != "flash" {
+		t.Fatalf("the second request was not admitted alongside the first: %s", m)
+	}
+	third := do(context.Background(), ar, "flash")
+	awaitQueued(t, ar, 1)
+	notAdmitted(t, third, "the third flash request")
+	first.release()
+	if m := admittedAt(t, third); m != "flash" {
+		t.Fatalf("the released slot did not admit the third: %s", m)
+	}
+	second.release()
+	third.release()
+	if got := c.callsSince(0); len(got) != 0 {
+		t.Errorf("card calls %v, want none: concurrent admissions swap nothing", got)
+	}
+}
+
+// A route asks for more slots than its engine holds: the excess is clamped to
+// what the engine multiplexes, and an engine reporting none holds one.
+func TestSlotsClampToEngine(t *testing.T) {
+	c := &card{free: 20 << 30}
+	a := &fakeEngine{id: "strata/flash", model: "flash", card: c} // reports no slots
+	a.loaded = true
+	b := &fakeEngine{id: "llama/27b", model: "27b", card: c, slots: 3}
+	ar := New(Options{
+		Routes: []Route{
+			{ID: a.id, Model: a.model, Namespace: "aaaaaaaaaaaa", Engine: a, Slots: 4},
+			{ID: b.id, Model: b.model, Namespace: "bbbbbbbbbbbb", Engine: b, Slots: 2},
+		},
+		MaxResidentStreak: 32,
+		DrainWait:         300 * time.Second,
+		LoadTimeout:       30 * time.Second,
+		VRAMMargin:        1 << 30,
+		VRAMFree:          c.freeBytes,
+		PollInterval:      10 * time.Millisecond,
+		Log:               slog.New(slog.NewJSONHandler(quietWriter{}, nil)),
+	})
+	if got := ar.slots[a.id]; got != 1 {
+		t.Errorf("an engine reporting no slots clamps %d, want 1", got)
+	}
+	if got := ar.slots[b.id]; got != 2 {
+		t.Errorf("slots %d, want the asked 2 within the engine's 3", got)
+	}
 }

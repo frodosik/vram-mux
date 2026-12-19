@@ -136,6 +136,11 @@ func (c *Citron) Unload(ctx context.Context, wait time.Duration) error {
 // Wake is the same explicit load; the server has no lazy-request mode.
 func (c *Citron) Wake(ctx context.Context) error { return c.Load(ctx) }
 
+// Slots reports how many sessions the server multiplexes at once: one. The slot
+// save/restore protocol is single-slot (/slots/0), and a route asking for more
+// is clamped to this. When the server grows per-session slots, this counts them.
+func (c *Citron) Slots() int { return 1 }
+
 // IsUnloaded reports a server saying it has no resident model.
 func (c *Citron) IsUnloaded(err error) bool {
 	var se *SlotError
