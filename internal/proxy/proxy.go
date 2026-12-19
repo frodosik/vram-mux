@@ -288,11 +288,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.notServed(w, r, nr.Model)
 			return
 		}
-		p.log.Warn("not admitted", "model", model, "err", err)
 		if r.Context().Err() != nil {
 			// The client walked away while the request waited for the card. Nobody is
 			// left to answer, and a request that never got the card is not a denial
-			// the operator has to read: no record, no counter, no body.
+			// the operator has to read: no record, no counter, no body, no log line.
+			// A real denial is logged once, by denied().
 			return
 		}
 		p.denied(w, r, model, err)
