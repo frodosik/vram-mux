@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 (2026-12-20)
+
 ### Added
 
 - **Chain-wide save gating**: before a save the store checks the whole key chain, not only the last key. A checkpoint
