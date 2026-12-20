@@ -2,10 +2,13 @@ package arbiter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -43,10 +46,16 @@ type fakeEngine struct {
 	mu          sync.Mutex
 	loaded      bool
 	loadErr     error
+	loadErrs    []error // one-shot errors tried before loadErr, for retry tests
 	unloadErr   error
 	saveTokens  int
 	restoreToke int
+	slots       int // sessions multiplexed; 0: the engine holds none reported
 }
+
+// Slots makes fakeEngine a multiplexer: a test sets slots to give the route
+// concurrency, and leaves it 0 to test the clamp to one.
+func (f *fakeEngine) Slots() int { return f.slots }
 
 // loads counts the load calls the card recorded.
 func loads(calls []string) (n int) {
@@ -85,10 +94,15 @@ func (f *fakeEngine) Restore(_ context.Context, name string) (int, int64, error)
 
 func (f *fakeEngine) Load(_ context.Context) error {
 	f.card.record("load " + f.id)
-	if f.loadErr != nil {
-		return f.loadErr
-	}
 	f.mu.Lock()
+	err := f.loadErr
+	if len(f.loadErrs) > 0 {
+		err, f.loadErrs = f.loadErrs[0], f.loadErrs[1:]
+	}
+	if err != nil {
+		f.mu.Unlock()
+		return err
+	}
 	f.loaded = true
 	f.mu.Unlock()
 	return nil
@@ -420,20 +434,26 @@ func TestVRAMGateWaitsForFreeMemory(t *testing.T) {
 	r.release()
 }
 
-// A load that is refused leaves the resident alone: the card does not move, and
-// the request is told the truth.
-func TestLoadRefusalKeepsResident(t *testing.T) {
+// A load refused after the old model was unloaded leaves the card idle: the old
+// route no longer holds it, and saying it does made the client read "GPU busy"
+// while the card was empty. The error names the load failure for the proxy.
+func TestLoadRefusalLeavesCardIdle(t *testing.T) {
 	c := &card{free: 20 << 30}
 	ar, a, b := newTest(t, c, 32)
 	b.loadErr = &engine.SlotError{Status: 503, Message: "GPU busy, retry after 30"}
 	ar.resident = a.id
 
 	r := do(context.Background(), ar, "27b")
-	if err := <-r.err; err == nil {
+	err := <-r.err
+	if err == nil {
 		t.Fatal("the swap reported success")
 	}
-	if ar.Resident() != a.id {
-		t.Errorf("resident %q after a refused load, want the old one", ar.Resident())
+	var lf *LoadFailed
+	if !errors.As(err, &lf) || lf.Route != b.id || lf.Model != b.model {
+		t.Errorf("error %v, want a *LoadFailed for %s", err, b.id)
+	}
+	if ar.Resident() != "" {
+		t.Errorf("resident %q after the old model was unloaded, want the card idle", ar.Resident())
 	}
 	// the queue is clean: the next request drains straight through
 	next := do(context.Background(), ar, "flash")
@@ -441,6 +461,134 @@ func TestLoadRefusalKeepsResident(t *testing.T) {
 		t.Fatalf("admitted %s", m)
 	}
 	next.release()
+}
+
+// A waiter that a pick marked chosen and busy, then its client disappeared
+// before it resumed, must release the card: otherwise every other waiter parks
+// forever behind a request that is gone.
+func TestCanceledChosenWaiterReleasesTheCard(t *testing.T) {
+	c := &card{free: 20 << 30}
+	ar, a, _ := newTest(t, c, 32)
+	ar.resident = a.id
+	ar.busy = true // keep the waiter parked, as a running request would
+
+	ctx, cancel := context.WithCancel(context.Background())
+	w := do(ctx, ar, "27b")
+	awaitQueued(t, ar, 1)
+
+	// Simulate another waiter's pick choosing w while w is still parked.
+	ar.mu.Lock()
+	ar.busy = false
+	ar.pick()
+	ar.mu.Unlock()
+	cancel()
+
+	select {
+	case err := <-w.err:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiter error %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the canceled chosen waiter did not return")
+	}
+	ar.mu.Lock()
+	busy := ar.busy
+	ar.mu.Unlock()
+	if busy {
+		t.Fatal("the canceled chosen waiter left the card busy")
+	}
+	next := do(context.Background(), ar, "flash")
+	if m := admittedAt(t, next); m != "flash" {
+		t.Fatalf("admitted %s after the canceled pick", m)
+	}
+	next.release()
+}
+
+// A load retry that is waiting between attempts returns the caller's context
+// error, not the last connection error, when the client goes away.
+func TestLoadRetryHonorsCancellation(t *testing.T) {
+	c := &card{free: 20 << 30}
+	ar, a, b := newTest(t, c, 32)
+	ar.opt.LoadRetry = 5 * time.Second
+	ar.resident = a.id
+	refused := &url.Error{Op: "Post", URL: "http://127.0.0.1:8001/models/load", Err: syscall.ECONNREFUSED}
+	b.loadErr = refused
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	r := do(ctx, ar, "27b")
+	go func() {
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if loads(c.callsSince(0)) > 0 {
+				close(done)
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		close(done)
+	}
+	cancel()
+	select {
+	case err := <-r.err:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled retry error %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the canceled load retry did not return")
+	}
+}
+
+// A transient engine-unreachable load (connection refused while the router is
+// starting) is retried, and the request proceeds without a 503 or a manual retry.
+func TestTransientLoadFailureIsRetried(t *testing.T) {
+	c := &card{free: 20 << 30}
+	ar, a, b := newTest(t, c, 32)
+	ar.opt.LoadRetry = time.Second
+	ar.resident = a.id
+	refused := &url.Error{Op: "Post", URL: "http://127.0.0.1:8001/models/load", Err: syscall.ECONNREFUSED}
+	b.loadErrs = []error{refused, refused}
+
+	r := do(context.Background(), ar, "27b")
+	if m := admittedAt(t, r); m != "27b" {
+		t.Fatalf("admitted %s after the engine came back", m)
+	}
+	r.release()
+	if ar.Resident() != b.id {
+		t.Errorf("resident %q, want %s", ar.Resident(), b.id)
+	}
+	if n := loads(c.callsSince(0)); n != 3 {
+		t.Errorf("load attempts %d, want the two refused attempts and the successful one", n)
+	}
+}
+
+// When the engine never answers within the retry window, the request fails with
+// the load failure (not a false "GPU busy"), and the card stays idle for the next
+// request.
+func TestTransientLoadFailureExhausts(t *testing.T) {
+	c := &card{free: 20 << 30}
+	ar, a, _ := newTest(t, c, 32)
+	ar.opt.LoadRetry = 80 * time.Millisecond
+	ar.resident = a.id
+	b := ar.byID["llama/27b"]
+	refused := &url.Error{Op: "Post", URL: "http://127.0.0.1:8001/models/load", Err: syscall.ECONNREFUSED}
+	b.Engine.(*fakeEngine).loadErrs = []error{refused, refused, refused, refused, refused, refused, refused, refused}
+	ar.byID["llama/27b"] = b
+
+	r := do(context.Background(), ar, "27b")
+	err := <-r.err
+	if err == nil {
+		t.Fatal("the swap succeeded with an unreachable engine")
+	}
+	var lf *LoadFailed
+	if !errors.As(err, &lf) || lf.Err == nil {
+		t.Errorf("error %v, want a *LoadFailed carrying the transport error", err)
+	}
+	if ar.Resident() != "" {
+		t.Errorf("resident %q after a failed load, want the card idle", ar.Resident())
+	}
 }
 
 func TestIntraRouterSwapUnloadsOldModel(t *testing.T) {
@@ -473,4 +621,77 @@ func TestIntraRouterSwapUnloadsOldModel(t *testing.T) {
 		}
 	}
 	r.release()
+}
+
+// A route whose engine multiplexes sessions admits its requests together: the
+// second is admitted while the first is still in flight, no swap is paid, and
+// the third waits for a release.
+func TestConcurrentAdmissionUpToSlots(t *testing.T) {
+	c := &card{free: 20 << 30}
+	a := &fakeEngine{id: "strata/flash", model: "flash", card: c, slots: 2}
+	a.loaded = true
+	ar := New(Options{
+		Routes: []Route{
+			{ID: a.id, Model: a.model, Namespace: "aaaaaaaaaaaa", Engine: a, Slots: 2},
+		},
+		MaxResidentStreak: 32,
+		DrainWait:         300 * time.Second,
+		LoadTimeout:       30 * time.Second,
+		VRAMMargin:        1 << 30,
+		VRAMFree:          c.freeBytes,
+		PollInterval:      10 * time.Millisecond,
+		Log:               slog.New(slog.NewJSONHandler(quietWriter{}, nil)),
+		InitialResident:   a.id,
+	})
+	if got := ar.slots[a.id]; got != 2 {
+		t.Fatalf("slots %d, want 2", got)
+	}
+	first := do(context.Background(), ar, "flash")
+	if m := admittedAt(t, first); m != "flash" {
+		t.Fatalf("admitted %s", m)
+	}
+	second := do(context.Background(), ar, "flash")
+	if m := admittedAt(t, second); m != "flash" {
+		t.Fatalf("the second request was not admitted alongside the first: %s", m)
+	}
+	third := do(context.Background(), ar, "flash")
+	awaitQueued(t, ar, 1)
+	notAdmitted(t, third, "the third flash request")
+	first.release()
+	if m := admittedAt(t, third); m != "flash" {
+		t.Fatalf("the released slot did not admit the third: %s", m)
+	}
+	second.release()
+	third.release()
+	if got := c.callsSince(0); len(got) != 0 {
+		t.Errorf("card calls %v, want none: concurrent admissions swap nothing", got)
+	}
+}
+
+// A route asks for more slots than its engine holds: the excess is clamped to
+// what the engine multiplexes, and an engine reporting none holds one.
+func TestSlotsClampToEngine(t *testing.T) {
+	c := &card{free: 20 << 30}
+	a := &fakeEngine{id: "strata/flash", model: "flash", card: c} // reports no slots
+	a.loaded = true
+	b := &fakeEngine{id: "llama/27b", model: "27b", card: c, slots: 3}
+	ar := New(Options{
+		Routes: []Route{
+			{ID: a.id, Model: a.model, Namespace: "aaaaaaaaaaaa", Engine: a, Slots: 4},
+			{ID: b.id, Model: b.model, Namespace: "bbbbbbbbbbbb", Engine: b, Slots: 2},
+		},
+		MaxResidentStreak: 32,
+		DrainWait:         300 * time.Second,
+		LoadTimeout:       30 * time.Second,
+		VRAMMargin:        1 << 30,
+		VRAMFree:          c.freeBytes,
+		PollInterval:      10 * time.Millisecond,
+		Log:               slog.New(slog.NewJSONHandler(quietWriter{}, nil)),
+	})
+	if got := ar.slots[a.id]; got != 1 {
+		t.Errorf("an engine reporting no slots clamps %d, want 1", got)
+	}
+	if got := ar.slots[b.id]; got != 2 {
+		t.Errorf("slots %d, want the asked 2 within the engine's 3", got)
+	}
 }

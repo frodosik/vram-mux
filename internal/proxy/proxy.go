@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -110,6 +111,60 @@ func (o observers) Reloaded(route string) {
 	}
 }
 
+// serveModels answers GET /v1/models and GET /v1/models/<id> from the route
+// table instead of forwarding them to the resident engine. A llama.cpp router
+// lists only its own presets, so a client that discovers models through the
+// proxy (Hermes's picker, for example) otherwise never learns about a Citron
+// route or any other engine on the same arbiter.
+func (p *Proxy) serveModels(w http.ResponseWriter, r *http.Request) bool {
+	if p.arb == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) || !strings.HasPrefix(r.URL.Path, "/v1/models") {
+		return false
+	}
+	type card struct {
+		ID      string `json:"id"`
+		Object  string `json:"object"`
+		Created int64  `json:"created"`
+		OwnedBy string `json:"owned_by"`
+	}
+	created := time.Now().Unix()
+	cardOf := func(id string) card {
+		return card{ID: id, Object: "model", Created: created, OwnedBy: "vram-mux"}
+	}
+	if r.URL.Path == "/v1/models" {
+		seen := map[string]bool{}
+		cards := make([]card, 0, len(p.models))
+		for _, route := range p.arb.Routes() {
+			if route.Model == "" || seen[route.Model] {
+				continue
+			}
+			seen[route.Model] = true
+			cards = append(cards, cardOf(route.Model))
+		}
+		writeModelJSON(w, r, http.StatusOK, map[string]any{"object": "list", "data": cards})
+		return true
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/v1/models/")
+	for _, route := range p.arb.Routes() {
+		if route.Model == id {
+			writeModelJSON(w, r, http.StatusOK, cardOf(id))
+			return true
+		}
+	}
+	writeModelJSON(w, r, http.StatusNotFound, map[string]any{"error": map[string]string{
+		"type": "invalid_request_error", "message": "model " + id + " is not served by this arbiter",
+	}})
+	return true
+}
+
+func writeModelJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_ = json.NewEncoder(w).Encode(v)
+}
+
 // reverseProxy forwards to one route's server. The client's Host and Origin are
 // kept so the server's own checks see the client's name; the route's api-key is
 // added, since the arbiter, not the client, picked the server.
@@ -161,6 +216,9 @@ func (p *Proxy) Close(ctx context.Context) error {
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.serveModels(w, r) {
+		return
+	}
 	gen := r.Method == http.MethodPost &&
 		(r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/responses")
 	if !gen {
@@ -221,18 +279,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a route that is not resident runs it on an engine whose model is not loaded,
 	// with no yield save of the conversation the card holds, beside the resident's
 	// turn. Admission is the same call for both paths.
+	acqStart := time.Now()
 	rt, rel, err := p.arb.Acquire(r.Context(), model)
+	acquireMs := time.Since(acqStart).Milliseconds()
 	if err != nil {
 		var nr *arbiter.NoRoute
 		if errors.As(err, &nr) {
 			p.notServed(w, r, nr.Model)
 			return
 		}
-		p.log.Warn("not admitted", "model", model, "err", err)
 		if r.Context().Err() != nil {
 			// The client walked away while the request waited for the card. Nobody is
 			// left to answer, and a request that never got the card is not a denial
-			// the operator has to read: no record, no counter, no body.
+			// the operator has to read: no record, no counter, no body, no log line.
+			// A real denial is logged once, by denied().
 			return
 		}
 		p.denied(w, r, model, err)
@@ -269,6 +329,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// (single-route mode) is visible in the log, not only in the client's label.
 		p.log.Info("request", "path", r.URL.Path, "client", client, "model", model, "route", t.route.id,
 			"action", t.action, "reason", t.reason, "tokens", t.tokens, "prepare_ms", prepared.Milliseconds(),
+			"status_ms", t.statusMs, "save_ms", t.saveMs, "save_wait_ms", t.saveWaitMs, "restore_ms", t.restoreMs,
+			"acquire_ms", acquireMs,
 			"status", sw.status, "client_gone", gone, "ms", time.Since(start).Milliseconds())
 	}()
 	p.proxies[t.route.id].ServeHTTP(sw, r)
@@ -313,7 +375,18 @@ func (p *Proxy) denied(w http.ResponseWriter, r *http.Request, model string, err
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = io.WriteString(w, `{"error":{"type":"server_error","code":503,"message":"the GPU is busy: `+err.Error()+`"}}`)
+	msg := "the GPU is busy: " + err.Error()
+	// A swap that unloaded the old model and then failed to load the new one left
+	// the card free. Calling that "GPU busy" sent the operator to check VRAM while
+	// the actual cause was the engine not answering its /models/load.
+	var lf *arbiter.LoadFailed
+	if errors.As(err, &lf) {
+		msg = "the model could not be loaded: " + lf.Error()
+	}
+	b, _ := json.Marshal(map[string]any{"error": map[string]any{
+		"type": "server_error", "code": 503, "message": msg,
+	}})
+	_, _ = w.Write(b)
 }
 
 // prefixRead is how much of a control POST is read for its model name. llama.cpp's

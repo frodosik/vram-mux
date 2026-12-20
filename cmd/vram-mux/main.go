@@ -62,13 +62,17 @@ type config struct {
 	MetricsListen string `env:"METRICS_LISTEN" default:"127.0.0.1:8082" help:"Address for /metrics, /requests and /health. Keep it private."`
 	SessionDir    string `env:"SESSION_DIR" help:"Strata's slot_save_path. Empty: a plain proxy, no disk cache."`
 
-	MaxGiB        float64 `name:"max-gib" env:"MAX_GIB" default:"40" help:"Total size cap of the session files, GiB. Least recently used go first."`
-	RetentionDays float64 `env:"RETENTION_DAYS" default:"7" help:"Delete session files unused for this many days."`
-	MinFreeMiB    float64 `name:"min-free-mib" env:"MIN_FREE_MIB" default:"4096" help:"Never leave less than this free on the session filesystem. Match Strata's --session-min-free-mib."`
+	MaxGiB               float64 `name:"max-gib" env:"MAX_GIB" default:"40" help:"Total size cap of the session files, GiB. The lowest marginal-value score goes first; age breaks ties."`
+	RetentionDays        float64 `env:"RETENTION_DAYS" default:"7" help:"Delete session files unused for this many days."`
+	MinFreeMiB           float64 `name:"min-free-mib" env:"MIN_FREE_MIB" default:"4096" help:"Never leave less than this free on the session filesystem. Match Strata's --session-min-free-mib."`
+	PrefixRetentionHours float64 `name:"prefix-retention-hours" env:"PREFIX_RETENTION_HOURS" default:"48" help:"Delete intermediate turn-boundary files unused this many hours: fork points die young. Roots and conversation tips keep RETENTION_DAYS. 0: prefixes keep the full retention."`
+	EvictHalfLifeHours   float64 `name:"evict-half-life-hours" env:"EVICT_HALF_LIFE_HOURS" default:"8" help:"Age decay of the eviction score: a file's value halves every this many hours past its last use, so a stale reviewer yields to a fresh tip. 0: no decay, a flat per-GiB ranking."`
 
 	MinTokens             int     `env:"MIN_TOKENS" default:"15000" help:"Save conversations of at least this many tokens."`
 	ParkMinTokens         int     `env:"PARK_MIN_TOKENS" default:"-1" help:"Strata's --conversation-cache-min-tokens. -1 reads it from Strata."`
 	RegrowTokens          int     `env:"REGROW_TOKENS" default:"4096" help:"Save a conversation again once it has grown this much past its file."`
+	SaveMinGapPct         int     `name:"save-min-gap-pct" env:"SAVE_MIN_GAP_PCT" default:"3" help:"Chain-wide save gap for switch and idle: max(--regrow-tokens, tokens x this percent of the context); an ancestor within the gap skips the save. 0: base floor only."`
+	YieldRegrowTokens     int     `name:"yield-regrow-tokens" env:"YIELD_REGROW_TOKENS" default:"1024" help:"Chain-wide save gap on a yield: a yield always loses the live slot. 0: exact-key gate only on yield."`
 	IdleSaveS             float64 `name:"idle-save-s" env:"IDLE_SAVE_S" default:"3" help:"Quiet seconds after a turn before it is saved. 0: save only when a switch would lose it."`
 	MaxIdleSaveTokens     int     `name:"max-idle-save-tokens" env:"MAX_IDLE_SAVE_TOKENS" default:"32768" help:"Skip a background idle save of a conversation longer than this: a 100K-token session writes 1.4 GB in ~110 s and holds the save lock, so a queued request waits for it. The yield save at a switch writes the same file in ~4 s. 0: no cap."`
 	SnapshotBytesPerToken int64   `env:"SNAPSHOT_BYTES_PER_TOKEN" default:"65536" help:"RAM per token of a parked conversation, to predict when Strata will refuse to park one."`
@@ -79,12 +83,13 @@ type config struct {
 	StrataAPIKey  string `name:"strata-api-key" env:"STRATA_API_KEY" help:"Bearer token Strata needs, if any."`
 	StrataNeedMiB int64  `name:"strata-need-mib" env:"STRATA_NEED_MIB" default:"0" help:"VRAM the Strata route must have free to load: its floor, not what it fills (expert-cache auto sizes to the free VRAM it finds). 0: gate on the margin only."`
 
-	Routes []string `name:"route" env:"ROUTES" sep:" " help:"One route per occurrence: dialect|id|model|base|api-key|need-mib. Example: llama|llama/Swift-27B|qwen3.8-swift-1.5-architect|http://127.0.0.1:8001|secret|18000"`
+	Routes []string `name:"route" env:"ROUTES" sep:" " help:"One route per occurrence: dialect|id|model|base|api-key|need-mib. Dialects: strata, llama, citron. Example: llama|llama/Swift-27B|qwen3.8-swift-1.5-architect|http://127.0.0.1:8001|secret|18000"`
 
 	MaxResidentStreak int     `name:"max-resident-streak" env:"MAX_RESIDENT_STREAK" default:"32" help:"Requests of the resident route drained before a waiter may take the card. 0: unbounded."`
 	VRAMMarginMiB     int64   `name:"vram-margin-mib" env:"VRAM_MARGIN_MIB" default:"1024" help:"Bytes that must stay free on the card before a route is loaded."`
 	DrainWaitS        float64 `name:"drain-wait-s" env:"DRAIN_WAIT_S" default:"300" help:"How long a yield waits for a running turn to finish."`
 	LoadTimeoutS      float64 `name:"load-timeout-s" env:"LOAD_TIMEOUT_S" default:"600" help:"The whole swap: drain, free-VRAM gate, load."`
+	LoadRetryS        float64 `name:"load-retry-s" env:"LOAD_RETRY_S" default:"200" help:"How long a load that failed because the engine was not answering (connection refused, dropped connection) is retried."`
 	VRAMSysfs         string  `name:"vram-sysfs" env:"VRAM_SYSFS" default:"/sys/class/drm/card0/device" help:"The amdgpu device node the free-VRAM gate reads."`
 	GPUIndex          int64   `name:"gpu-index" env:"GPU_INDEX" default:"-1" help:"The card nvidia-smi answers for when no amdgpu card is found: -1 picks the card with the most VRAM."`
 	VRAMPollS         float64 `name:"vram-poll-s" env:"VRAM_POLL_S" default:"2" help:"How often the free-VRAM gate re-reads the card while it waits for a load."`
@@ -110,9 +115,10 @@ func (c *config) Validate() error {
 		return err
 	}
 	if c.MaxGiB <= 0 || c.RetentionDays <= 0 || c.MinTokens < 1 || c.SnapshotBytesPerToken <= 0 || c.MaxBodyMiB < 1 ||
-		c.ShutdownS <= 0 || c.MinFreeMiB < 0 || c.IdleSaveS < 0 || c.MaxIdleSaveTokens < 0 || c.RegrowTokens < 0 || c.Log.MaxSizeMiB < 1 ||
-		c.VRAMMarginMiB < 0 || c.VRAMPollS <= 0 || c.DrainWaitS <= 0 || c.LoadTimeoutS <= 0 || c.BodyDivisor < 0 || c.MaxResidentStreak < 0 || c.GPUIndex < -1 {
-		return errors.New("sizes, limits and timeouts must be positive (--min-free-mib, --idle-save-s, --regrow-tokens, --max-resident-streak, --vram-margin-mib, --body-divisor and --gpu-index may be -1)")
+		c.ShutdownS <= 0 || c.MinFreeMiB < 0 || c.IdleSaveS < 0 || c.MaxIdleSaveTokens < 0 || c.RegrowTokens < 0 ||
+		c.SaveMinGapPct < 0 || c.YieldRegrowTokens < 0 || c.PrefixRetentionHours < 0 || c.EvictHalfLifeHours < 0 || c.Log.MaxSizeMiB < 1 ||
+		c.VRAMMarginMiB < 0 || c.VRAMPollS <= 0 || c.DrainWaitS <= 0 || c.LoadTimeoutS <= 0 || c.LoadRetryS <= 0 || c.BodyDivisor < 0 || c.MaxResidentStreak < 0 || c.GPUIndex < -1 {
+		return errors.New("sizes, limits and timeouts must be positive (--min-free-mib, --idle-save-s, --regrow-tokens, --max-resident-streak, --vram-margin-mib, --body-divisor and --gpu-index may be -1; --save-min-gap-pct, --yield-regrow-tokens, --prefix-retention-hours and --evict-half-life-hours may be 0)")
 	}
 	if c.StrataModel == "" && len(c.Routes) == 0 {
 		return errors.New("--strata-model is required, or give at least one --route")
@@ -164,8 +170,8 @@ func (c *config) routes() ([]arbiter.Route, error) {
 		if len(f) != 6 {
 			return nil, fmt.Errorf("--route needs dialect|id|model|base|api-key|need-mib, got %q", spec)
 		}
-		if f[0] != "strata" && f[0] != "llama" {
-			return nil, fmt.Errorf("--route dialect must be strata or llama, got %q", f[0])
+		if f[0] != "strata" && f[0] != "llama" && f[0] != "citron" {
+			return nil, fmt.Errorf("--route dialect must be strata, llama or citron, got %q", f[0])
 		}
 		need, err := strconv.ParseInt(f[5], 10, 64)
 		if err != nil || need < 0 {
@@ -199,6 +205,8 @@ func (c *config) routes() ([]arbiter.Route, error) {
 			out[i].Engine = engine.NewStrata(engine.Options{ID: r.ID, Model: r.Model, Base: r.Base, APIKey: r.APIKey, LoadTimeout: load})
 		case "llama":
 			out[i].Engine = engine.NewLlama(engine.Options{ID: r.ID, Model: r.Model, Base: r.Base, APIKey: r.APIKey, LoadTimeout: load})
+		case "citron":
+			out[i].Engine = engine.NewCitron(engine.Options{ID: r.ID, Model: r.Model, Base: r.Base, APIKey: r.APIKey, LoadTimeout: load})
 		}
 	}
 	return out, nil
@@ -286,7 +294,10 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 	var st *store.Store
 	if cfg.SessionDir != "" {
 		st = store.New(store.Options{Dir: cfg.SessionDir, MaxBytes: maxBytes, Log: log, OnEvict: m.Evicted,
-			MaxAge: time.Duration(cfg.RetentionDays * 24 * float64(time.Hour)), MinFree: int64(cfg.MinFreeMiB * (1 << 20))})
+			MaxAge: time.Duration(cfg.RetentionDays * 24 * float64(time.Hour)), MinFree: int64(cfg.MinFreeMiB * (1 << 20)),
+			PrefixMaxAge:  time.Duration(cfg.PrefixRetentionHours * float64(time.Hour)),
+			EvictHalfLife: time.Duration(cfg.EvictHalfLifeHours * float64(time.Hour)),
+			RootMaxTokens: cfg.MinTokens})
 		if err := st.Load(); err != nil {
 			log.Warn("session folder unreadable; disk cache off, plain proxy", "dir", cfg.SessionDir, "err", err)
 			st = nil
@@ -312,6 +323,7 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 		MaxResidentStreak: cfg.MaxResidentStreak,
 		DrainWait:         time.Duration(cfg.DrainWaitS * float64(time.Second)),
 		LoadTimeout:       time.Duration(cfg.LoadTimeoutS * float64(time.Second)),
+		LoadRetry:         time.Duration(cfg.LoadRetryS * float64(time.Second)),
 		VRAMMargin:        cfg.VRAMMarginMiB << 20,
 		VRAMFree:          engine.FreeVRAM,
 		PollInterval:      time.Duration(cfg.VRAMPollS * float64(time.Second)),
@@ -319,15 +331,17 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 		// configured. Without --route flags the single route built from --upstream
 		// answers every request, and the proxy logs the model each one asked for.
 		Strict: len(cfg.Routes) > 0,
-		// The Strata route owns the card at startup: a --lazy server takes its model
-		// on the first request, so the arbiter must not load it and must not read the
-		// engine as idle. The strata route is always routes[0].
-		InitialResident: routes[0].ID,
+		// Only a Strata route (the lazy server built from --upstream) owns the card
+		// at startup; it takes its model on the first request, so the arbiter must
+		// not load it and must not read the engine as idle. A route list without
+		// Strata starts with the card idle and loads on the first admitted request.
+		InitialResident: initialResident(routes),
 		Log:             log,
 		Observers:       m,
 	})
 	p := proxy.New(proxy.Options{Arbiter: arb, Store: st, MaxBody: cfg.MaxBodyMiB << 20, Metrics: m, Log: log,
 		Policy: proxy.Policy{MinTokens: cfg.MinTokens, ParkMinTokens: cfg.ParkMinTokens, RegrowTokens: cfg.RegrowTokens,
+			SaveMinGapPct: cfg.SaveMinGapPct, YieldRegrowTokens: cfg.YieldRegrowTokens,
 			IdleDelay: time.Duration(cfg.IdleSaveS * float64(time.Second)), MaxIdleSaveTokens: cfg.MaxIdleSaveTokens,
 			SnapshotBytesPerToken: cfg.SnapshotBytesPerToken, BodyDivisor: cfg.BodyDivisor}})
 
@@ -371,4 +385,14 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 	})
 	log.Info("listening", "listen", proxyL.Addr().String(), "upstream", cfg.Upstream, "admin", adminL.Addr().String())
 	return g.Wait()
+}
+
+// initialResident is the route the arbiter treats as holding the card at
+// startup. Only the Strata route is built from --upstream as a lazy server that
+// must not be loaded at boot; every other dialect starts with the card idle.
+func initialResident(routes []arbiter.Route) string {
+	if len(routes) > 0 && routes[0].Dialect == "strata" {
+		return routes[0].ID
+	}
+	return ""
 }

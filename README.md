@@ -9,7 +9,7 @@ architect/auditor on `llama-server` — normally pays for every model switch and
 **What vram-mux does.** A drop-in reverse proxy that multiplexes one GPU across engine processes: **resident-drain
 scheduling** (kills model ping-pong), a **hardware free-VRAM gate** (AMD `amdgpu` sysfs + NVIDIA `nvidia-smi`), and
 **prefix-indexed NVMe KV session save/restore** — turning a 2-minute re-prefill into an **84–389 ms** disk restore.
-Clients change nothing: point them at the proxy. Strict mode is on: a request must name a model the mux serves, and a model
+Clients change nothing: point them at the proxy. `GET /v1/models` lists every configured route's client model id, so model pickers discover each engine on the card. Strict mode is on: a request must name a model the mux serves, and a model
 it does not serve gets 404 — never an answer from the route that happens to hold the card. Check `model=` next to `route=`
 in `/requests`.
 
@@ -49,7 +49,7 @@ A route handoff (drain + gate + load) costs ~4 s typical, 8–24 s worst. `examp
 
 - **Multi-engine.** `llama-swap` swaps models inside one llama.cpp server. `vram-mux` multiplexes *separate engine
   processes* — Strata and `llama-server` in the same box — each route with its own base URL, api key, VRAM floor and
-  dialect (`strata` and `llama`), and the arbiter owns every load: it never wakes an engine by sending it a request.
+  dialect (`strata`, `llama` and `citron`), and the arbiter owns every load: it never wakes an engine by sending it a request. A `citron` route uses the same disk session protocol, so its conversations survive a swap.
 - **KV slots survive unloads, across forks.** Conversations are written to NVMe keyed by the hash chain of their messages,
   with a prefix index over turn boundaries, so a `subagent_fork`, a return to an older turn, or a return after a full model
   swap restores the engine's cache — 84–389 ms instead of a 7–120 s re-prefill.
@@ -99,8 +99,12 @@ answer.
 `dc-<ns>-<fingerprint>-<key>-<tokens>.session`. `Covered` — "this is already on disk" — checks only the last key. The
 prefix index never aliases forward to a longer descendant's file. The fingerprint covers the engine's model, version,
 context, KV type and control vector; when any change, the old files are deleted, since the engine rejects them anyway.
-Files unused for `--retention-days` are deleted; the total is capped at `--max-gib`, least recently used first; before a
-save the store evicts until the file fits under the cap and leaves `--min-free-mib` free, and skips the save if it doesn't.
+Files unused for `--retention-days` are deleted — a turn-boundary prefix alias at the shorter
+`--prefix-retention-hours`; the total is capped at `--max-gib`, lowest marginal-value score first (unique tokens over
+the nearest surviving chain ancestor, weighed by role, decayed by age), age breaking ties; before a save the store
+evicts until the file fits under the cap and leaves `--min-free-mib` free, and skips the save if it doesn't. Roles
+follow the surviving index: after a restart the deepest surviving checkpoint of a chain is scored as a tip, so it
+keeps `--retention-days` and is served unfiltered by `Lookup`.
 The store's counts are the folder: a key keeps one file, so a save of the same last chain key deletes the older file of
 that key, and the cap counts the turn-boundary files the prefix index holds — `vram_mux_files` and `vram_mux_bytes` cover
 every session file the store owns, not the last-key files alone.
@@ -116,6 +120,12 @@ restores that file first — the engine reads only what came after it.
   switch writes the same file in ~4 s.
 - **at a switch / yield**: when the conversation would be lost — a disk restore is about to replace it, the engine would
   refuse to park it, or the arbiter is giving the card to another route.
+- **chain gate**: before any save the store scans the whole key chain, not just the last key: a checkpoint indexed for any
+  ancestor key — no deeper than this conversation, on disk at its indexed size, within the trigger's gap — makes the save
+  a `covered_chain` skip. The gap is `max(--regrow-tokens, tokens × --save-min-gap-pct / 100)` for switch and idle,
+  `--yield-regrow-tokens` for a yield, which always loses the live slot. Re-prefilling the gap costs ~0.5 s; writing the
+  snapshot costs 1.37 s and 1.6 GB. `--save-min-gap-pct 0` keeps the base floor only; `--yield-regrow-tokens 0` leaves
+  the exact-key gate as the only gate on a yield.
 - Turn-1 boundary files are admitted at `--min-tokens/4`, so a 1–2-message spawn can be restored later.
 
 **Admission counts.** A save's size comes from **the engine's own count** — `cache + prompt + predicted` tokens for the
@@ -126,7 +136,12 @@ at least `--min-tokens` and clamped to 4 KB–256 KB/token, so a small conversat
 **Arbiter.** One card, many routes. A request for a non-resident route is queued; the resident route drains up to
 `--max-resident-streak` requests, then the card yields: the held conversation is saved, the engine is unloaded, the free-VRAM
 gate checks `--vram-margin-mib` plus the new route's `--strata-need-mib` floor, and the new model is loaded within
-`--load-timeout-s`. Loads are owned by the arbiter: it never wakes an engine by sending it a request.
+`--load-timeout-s`. Loads are owned by the arbiter. A llama.cpp preset whose router reports `sleeping` counts as
+resident: its child is still running and the forwarded request wakes it, because `/models/load` answers a sleeping
+child with 400 `model is already running`. A load that fails because the engine process is not answering (connection
+refused, a dropped connection) is retried for `--load-retry-s`; a refusal the engine itself answered fails open to the
+engine. The card goes idle when an unload succeeds and the next load fails: `resident_info` reports no route, so the
+failure is not shown as "GPU busy".
 
 **Fail-open.** A failed save/restore, or a panic in the proxy's own logic, passes the request to the engine untouched. A
 file the engine rejects is deleted; a file it couldn't load for lack of RAM is kept for next time.
@@ -146,10 +161,14 @@ Every flag also has its UPPERCASE env var; the flag wins.
 | `--session-dir` | `SESSION_DIR` | (empty) | the engine's `slot_save_path`; empty = pass-through only |
 | `--max-gib` | `MAX_GIB` | `40` | total size cap for the files |
 | `--retention-days` | `RETENTION_DAYS` | `7` | delete files unused for this long |
+| `--prefix-retention-hours` | `PREFIX_RETENTION_HOURS` | `48` | delete turn-boundary prefix aliases unused this long; `0` = prefixes keep `--retention-days` like every other file |
+| `--evict-half-life-hours` | `EVICT_HALF_LIFE_HOURS` | `8` | age decay of the eviction ranking: a file's score halves every this many hours; `0` = no decay |
 | `--min-free-mib` | `MIN_FREE_MIB` | `4096` | free space to keep on the session disk |
-| `--min-tokens` | `MIN_TOKENS` | `15000` | don't save shorter conversations |
+| `--min-tokens` | `MIN_TOKENS` | `15000` | don't save shorter conversations; it is also the ceiling for a file to count as a chain root in the eviction score |
 | `--park-min-tokens` | `PARK_MIN_TOKENS` | `-1` | engine's `--conversation-cache-min-tokens`; `-1` reads it from Strata |
-| `--regrow-tokens` | `REGROW_TOKENS` | `4096` | save again once a conversation grew this much past its file |
+| `--regrow-tokens` | `REGROW_TOKENS` | `4096` | save again once a conversation grew this much past its file; setting it to `0` tightens the exact-key gate to exact-match |
+| `--save-min-gap-pct` | `SAVE_MIN_GAP_PCT` | `3` | chain-wide gap for switch and idle: `max(--regrow-tokens, tokens × this percent)`; `0` = base floor only |
+| `--yield-regrow-tokens` | `YIELD_REGROW_TOKENS` | `1024` | chain-wide gap on a yield, tighter than a switch; `0` = exact-key gate only on a yield |
 | `--idle-save-s` | `IDLE_SAVE_S` | `3` | quiet seconds after a turn; `0` = save only when a switch would lose it |
 | `--max-idle-save-tokens` | `MAX_IDLE_SAVE_TOKENS` | `32768` | skip a background idle save of a longer conversation; `0` = no cap |
 | `--snapshot-bytes-per-token` | `SNAPSHOT_BYTES_PER_TOKEN` | `65536` | RAM per token of a parked conversation, to predict park refusals |
@@ -158,11 +177,12 @@ Every flag also has its UPPERCASE env var; the flag wins.
 | `--strata-model` | `STRATA_MODEL` | (empty) | the model the Strata route answers for; required with a Strata route |
 | `--strata-api-key` | `STRATA_API_KEY` | (empty) | bearer token, plain or `file:PATH` so it never appears in `ps` |
 | `--strata-need-mib` | `STRATA_NEED_MIB` | `0` | VRAM the Strata route needs to load: its floor, not what it fills; `0` = gate on margin only |
-| `--route` | `ROUTES` | (empty) | one per occurrence: `dialect\|id\|model\|base\|api-key\|need-mib`; dialects `strata` and `llama`. `ROUTES` is space-separated, so one systemd `Environment=` line carries several routes (a comma inside a spec is one value) |
+| `--route` | `ROUTES` | (empty) | one per occurrence: `dialect\|id\|model\|base\|api-key\|need-mib`; dialects `strata`, `llama` and `citron`. `ROUTES` is space-separated, so one systemd `Environment=` line carries several routes (a comma inside a spec is one value) |
 | `--max-resident-streak` | `MAX_RESIDENT_STREAK` | `32` | resident requests drained before a waiter takes the card; `0` = unbounded |
 | `--vram-margin-mib` | `VRAM_MARGIN_MIB` | `1024` | free VRAM that must remain before a route loads |
 | `--drain-wait-s` | `DRAIN_WAIT_S` | `300` | how long a yield waits for a running turn |
 | `--load-timeout-s` | `LOAD_TIMEOUT_S` | `600` | the whole swap: drain, gate, load |
+| `--load-retry-s` | `LOAD_RETRY_S` | `200` | how long a load whose engine is not answering (connection refused, dropped connection) is retried |
 | `--vram-sysfs` | `VRAM_SYSFS` | `/sys/class/drm/card0/device` | amdgpu device node; auto-detects the card with most VRAM when left default |
 | `--gpu-index` | `GPU_INDEX` | `-1` | pin a card for the nvidia-smi backend; `-1` = largest |
 | `--vram-poll-s` | `VRAM_POLL_S` | `2` | how often the gate re-reads the card |
@@ -182,10 +202,14 @@ On `--metrics-listen`, keep it private:
 
 - `/metrics` — Prometheus text, namespace `vram_mux_*`: `vram_mux_requests_total{action}` (`continue`, `ram`, `disk`,
   `miss`, `busy`, `unkeyed`, `pass`, `error`, `refused`, `denied`), `vram_mux_saves_total`,
-  `vram_mux_saves_by_trigger_total{trigger=idle|switch|yield}`, `vram_mux_saves_skipped_total{reason}`,
+  `vram_mux_saves_by_trigger_total{trigger=idle|switch|yield}`, `vram_mux_saves_skipped_total{reason}` (reason
+  `short`, `on_disk`, `covered_chain`, `no_room`, `queue_busy`, `idle_too_long`, `parks`),
   `vram_mux_restores_total`, `vram_mux_saved_bytes_total` / `vram_mux_restored_bytes_total`, the
   `vram_mux_save_seconds` / `vram_mux_restore_seconds` / `vram_mux_swap_seconds` histograms,
-  `vram_mux_evictions_total{reason}` and `vram_mux_evicted_bytes_total{reason}`, `vram_mux_files` and
+  `vram_mux_evictions_total{reason}` and `vram_mux_evicted_bytes_total{reason}`,
+  `vram_mux_evicted_marginal_tokens_total{reason,kind}` (the unique tokens a deleted file added over its nearest
+  surviving chain ancestor; `kind` is `root`, `last_key`, `prefix_alias`, or `none` for non-score deletions),
+  `vram_mux_files` and
   `vram_mux_bytes` (the whole folder the store owns), `vram_mux_max_bytes`, `vram_mux_resident_info{route,model}`
   (1 for the route holding the card), `vram_mux_swaps_total`, `vram_mux_swap_blocked_total{reason}`,
   `vram_mux_reloads_total{route}`, `vram_mux_re_prefill_tokens_total`, `vram_mux_queue_length`.
@@ -195,13 +219,16 @@ On `--metrics-listen`, keep it private:
 - `/health` — the resident's health.
 
 Logs are structured (`slog`), one `request` line per generation request; saves, restores, skipped saves and evictions get a
-line each. Prompt and answer text is never logged.
+line each — a skipped save logs its `reason`, `trigger` and the gap that decided it: the chain-wide gap, or
+`--regrow-tokens` on an exact-key skip; an `evict` line carries the file's `kind`, total `tokens` and `marginal_tokens`
+for score evictions, plus the `score` that ranked them. Prompt and answer text is never logged.
 
 ## Limitations
 
 - **One card.** Multi-GPU is not implemented: the arbiter owns one card, all routes share it.
 - **VRAM gate:** amdgpu sysfs (`mem_info_vram_total` / `mem_info_vram_used`), with a nvidia-smi fallback; NVIDIA needs
   `nvidia-smi` installed and `--gpu-index` to pin a card. Strata + llama-server runs on NVIDIA CUDA the same way as on AMD.
+- The `citron` dialect expects `GET /v1/status`, `POST /v1/load`, `POST /v1/unload?wait=N` and `POST /slots/0?action=save|restore` with a basename body. The Citron server must be started with `--slot-save-path` pointing at the same directory as the arbiter's session store. Save/restore uses the server's `n_saved`/`n_written` and `n_restored`/`n_read` fields.
 - Pinned to Strata v0.1.45–v0.1.61 slot APIs: `POST /slots/0?action=save|restore`, `parallel` at 1, `slot_save_path`,
   `/v1/status` and the JSON `/metrics`. A later engine change makes the proxy fail open into a pass-through.
 - A route that reports no token count (llama.cpp) uses the `--body-divisor` estimate for its saves.

@@ -15,10 +15,17 @@ import (
 
 // Policy tunes when the cache saves.
 type Policy struct {
-	MinTokens     int           // save conversations of at least this many tokens
-	ParkMinTokens int           // the engine parks only these; -1 asks the engine
-	RegrowTokens  int           // save again once a conversation has grown this much past its file
-	IdleDelay     time.Duration // quiet time after a turn before it is saved; 0: never
+	MinTokens     int // save conversations of at least this many tokens
+	ParkMinTokens int // the engine parks only these; -1 asks the engine
+	RegrowTokens  int // save again once a conversation has grown this much past its file
+	// SaveMinGapPct: the chain-wide gap for switch and idle is
+	// max(RegrowTokens, tokens * SaveMinGapPct / 100): a floor that scales
+	// gently with context length. 0: base floor only.
+	SaveMinGapPct int
+	// YieldRegrowTokens: the chain-wide gap on a yield, tighter than a switch
+	// because a yield always loses the live slot. 0: exact-key gate only on yield.
+	YieldRegrowTokens int
+	IdleDelay         time.Duration // quiet time after a turn before it is saved; 0: never
 	// MaxIdleSaveTokens: the background idle save is skipped above this. A
 	// 100K-token session writes 1.4 GB in ~110 s, and the save holds the save
 	// lock, so a queued request waits for it. The yield save at a switch writes the
@@ -42,16 +49,17 @@ const (
 
 // Actions, one per generation request.
 const (
-	actContinue = "continue" // continues the live conversation
-	actRAM      = "ram"      // switches to a conversation parked in RAM
-	actDisk     = "disk"     // switches to a conversation restored from its file
-	actMiss     = "miss"     // switches to a conversation with no copy anywhere
-	actBusy     = "busy"     // other requests in flight: passed through untouched
-	actUnkeyed  = "unkeyed"  // a body the cache can't key
-	actPass     = "pass"     // the engine didn't answer, or the body was too big to look at
-	actRefused  = "refused"  // the model the request named is not one this arbiter serves
-	actDenied   = "denied"   // a served model the card was busy for: 503
-	actError    = "error"    // the cache's own logic failed
+	actContinue    = "continue"    // continues the live conversation
+	actRAM         = "ram"         // switches to a conversation parked in RAM
+	actDisk        = "disk"        // switches to a conversation restored from its file
+	actMiss        = "miss"        // switches to a conversation with no copy anywhere
+	actBusy        = "busy"        // other requests in flight: passed through untouched
+	actUnkeyed     = "unkeyed"     // a body the cache can't key
+	actSessionless = "sessionless" // the engine has no disk session protocol
+	actPass        = "pass"        // the engine didn't answer, or the body was too big to look at
+	actRefused     = "refused"     // the model the request named is not one this arbiter serves
+	actDenied      = "denied"      // a served model the card was busy for: 503
+	actError       = "error"       // the cache's own logic failed
 )
 
 // route is one (backend, model) identity and everything the cache remembers
@@ -108,6 +116,13 @@ type ticket struct {
 	keys           []string
 	prev           []string // the live conversation this request switched away from
 	prevParks      bool
+	// prepare sub-phases, logged on the request line so a slow prepare is
+	// attributed without correlating a second log.
+	statusMs, saveMs, saveWaitMs, restoreMs int64
+	// restoreNotFound marks a restore the engine answered 404: the file was
+	// evicted between Lookup and the engine call, so prepare retries once
+	// with whatever the index still owns.
+	restoreNotFound bool
 }
 
 // route returns the cache's state for one route id; the proxy needs it to
@@ -235,21 +250,30 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 		t.action, t.reason = actUnkeyed, "no_messages"
 		return t
 	}
+	if sl, ok := r.eng.(interface{ Sessionless() bool }); ok && sl.Sessionless() {
+		t.action, t.reason = actSessionless, "no_disk_cache"
+		return t
+	}
+	st0 := time.Now()
 	st, err := r.eng.Status(ctx)
+	t.statusMs = time.Since(st0).Milliseconds()
 	if err != nil {
 		t.action, t.reason = actPass, "status_"+engine.ErrorKind(err)
 		return t
 	}
-	if c.restarted(r, st) {
-		r.live = nil
+	c.restarted(r, st) // clears the live belief and RAM view of a restarted, unloaded or sleeping engine
+	// The prompt estimate is computed once: it sizes the live count for a router
+	// that reports nothing, bounds Lookup (the engine reuses a restore only when
+	// its live count is a prefix of the prompt), and records the cost of a miss
+	// in re_prefill_tokens_total. A session save is keyed by the last key and the
+	// engine's own count; the estimate only decides what is worth saving.
+	promptEst := 0
+	if c.pol.BodyDivisor > 0 {
+		promptEst = len(body) / c.pol.BodyDivisor
 	}
-	// How many tokens the engine holds for the conversation it last served. Strata
-	// says; the llama.cpp router says nothing, so the request body sizes it: a
-	// session save is keyed by the last key and the engine's own count, the
-	// estimate only decides whether a save is worth starting.
 	live := st.LiveTokens
-	if live <= 0 && c.pol.BodyDivisor > 0 {
-		live = len(body) / c.pol.BodyDivisor
+	if live <= 0 {
+		live = promptEst
 	}
 	c.mu.Lock()
 	r.liveTokens = live
@@ -261,15 +285,18 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 
 	// A switch. An idle save under way finishes first; the engine would queue this
 	// request behind it anyway.
+	sw0 := time.Now()
 	c.saveMu.Lock()
+	t.saveWaitMs = time.Since(sw0).Milliseconds()
 	defer c.saveMu.Unlock()
 	en, err := c.identity(ctx, r)
 	var fp string
 	switch {
 	case err == nil:
 		fp = c.learn(r, en)
-	case !st.Loaded:
-		// An unloaded engine has no /metrics to read a fingerprint from. The last one we
+	case !st.Loaded || st.Sleeping:
+		// An unloaded engine (or a sleeping one whose /models read failed) has no
+		// /metrics to read a fingerprint from. The last one we
 		// learned, or the newest file of this route on disk, is what a restore has to
 		// match; a cold start with no files has nothing to restore.
 		c.mu.Lock()
@@ -302,19 +329,17 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 		// a conversation the engine reads whole. 0 (no estimate, --body-divisor
 		// 0): prefix aliases are skipped. Lookup's exact last-key entry — the
 		// conversation's own turn boundary — passes unfiltered.
-		m := 0
-		if c.pol.BodyDivisor > 0 {
-			m = len(body) / c.pol.BodyDivisor
-		}
-		file, onDisk = c.files.Lookup(r.ns, fp, keys, m)
+		file, onDisk = c.files.Lookup(r.ns, fp, keys, promptEst)
 	}
 	if r.live != nil {
 		t.prev, t.tokens = r.live, live
 		t.prevParks = c.willPark(live, en, r)
 		if t.prevParks && !onDisk {
-			c.skip("parks", live)
+			c.skip("parks", live, "switch", 0)
 		} else {
+			sv0 := time.Now()
 			c.save(ctx, r, fp, r.live, live, live, "switch")
+			t.saveMs = time.Since(sv0).Milliseconds()
 		}
 	}
 	switch {
@@ -322,13 +347,24 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 		t.action, t.reason = actRAM, "parked"
 	case !onDisk:
 		t.action, t.reason = actMiss, "no_copy"
-		c.m.prefill(len(keys)) // nothing to restore: the engine reads the whole prompt
+		c.m.prefill(promptEst) // nothing to restore: the engine reads the whole prompt
 	case c.restore(ctx, r, file, t):
 		t.action, t.reason = actDisk, "restored"
 		t.prevParks = false // a restore drops the outgoing conversation
 	default:
+		// The engine answered 404: the file was evicted between Lookup and the
+		// engine call. The index no longer owns it (restore forgot it), so one
+		// more Lookup finds the next file the chain still has — an older turn
+		// boundary restores a shorter conversation, better than a full prefill.
+		if t.restoreNotFound {
+			if f2, ok2 := c.files.Lookup(r.ns, fp, keys, promptEst); ok2 && c.restore(ctx, r, f2, t) {
+				t.action, t.reason = actDisk, "restored"
+				t.prevParks = false
+				return t
+			}
+		}
 		t.action, t.reason = actMiss, "restore_failed"
-		c.m.prefill(len(keys))
+		c.m.prefill(promptEst)
 	}
 	return t
 }
@@ -365,7 +401,13 @@ func (c *cache) SaveLive(ctx context.Context, r arbiter.Route) {
 	if live == nil || fp == "" {
 		return
 	}
-	if st, err := rt.eng.Status(ctx); err == nil && st.Loaded && st.LiveTokens > tokens {
+	st, err := rt.eng.Status(ctx)
+	if err == nil && st.Sleeping {
+		// Sleeping released the weights and context: there is nothing to save,
+		// and a slot call would wake the model just before the unload.
+		return
+	}
+	if err == nil && st.Loaded && st.LiveTokens > tokens {
 		tokens = st.LiveTokens // Strata says how much it holds; the router says nothing
 	}
 	if tokens <= 0 {
@@ -391,7 +433,7 @@ func (c *cache) invalidate() {
 func (c *cache) restarted(r *route, st engine.Status) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	gone := (r.started != 0 && st.Started != r.started) || !st.Loaded
+	gone := (r.started != 0 && st.Started != r.started) || !st.Loaded || st.Sleeping
 	r.started = st.Started
 	if gone {
 		r.live, r.ram = nil, nil
@@ -453,9 +495,11 @@ func (c *cache) willPark(tokens int, en engine.CacheInfo, _ *route) bool {
 	return err == nil && est+en.MinFreeMiB<<20 <= avail+en.ParkedBytes
 }
 
-func (c *cache) skip(reason string, tokens int) {
+// skip records a save not made: the reason, the trigger that asked for the
+// save, and the effective chain-wide gap the gate used (0 where no gap applies).
+func (c *cache) skip(reason string, tokens int, trigger string, gap int) {
 	c.m.skipped.WithLabelValues(reason).Inc()
-	c.log.Info("save skipped", "reason", reason, "tokens", tokens)
+	c.log.Info("save skipped", "reason", reason, "trigger", trigger, "gap", gap, "tokens", tokens)
 }
 
 // save writes the live conversation to disk unless it is short, already on disk
@@ -472,6 +516,16 @@ func (c *cache) save(ctx context.Context, r *route, fp string, live []string, to
 	if ownTokens <= 0 {
 		ownTokens = tokens
 	}
+	// The chain-wide gap is per trigger: switch/idle/other share the base floor
+	// that scales gently with context length; a yield always loses the live slot,
+	// so its gate is tighter, and 0 means the exact-key gate is the only gate.
+	maxGap := c.pol.RegrowTokens
+	if g := tokens * c.pol.SaveMinGapPct / 100; g > maxGap {
+		maxGap = g
+	}
+	if trigger == "yield" {
+		maxGap = c.pol.YieldRegrowTokens
+	}
 	switch {
 	// The first turn boundary — one or two chain keys — is saved below MinTokens
 	// when it carries real content (a quarter of MinTokens): its file is the
@@ -482,10 +536,17 @@ func (c *cache) save(ctx context.Context, r *route, fp string, live []string, to
 	// the route's bytes-per-token: the guard below learns the estimate only from
 	// saves of at least MinTokens.
 	case ownTokens < c.pol.MinTokens && (len(live) > 2 || ownTokens < c.pol.MinTokens/4):
-		c.skip("short", ownTokens)
+		c.skip("short", ownTokens, trigger, 0) // the token floor fired, not a gap
 		return
 	case c.files.Covered(r.ns, fp, live, tokens-c.pol.RegrowTokens):
-		c.skip("on_disk", tokens)
+		c.skip("on_disk", tokens, trigger, c.pol.RegrowTokens) // the exact-key window decided
+		return
+	// The chain-wide gate: an ancestor checkpoint on disk, no deeper than this
+	// conversation, within the trigger's gap. Re-prefilling that gap costs far
+	// less than writing the whole snapshot, which is the write amplification the
+	// store measured (1.6 GB and 1.37 s to avoid ~0.5 s of prefill).
+	case maxGap > 0 && c.files.CoveredChain(r.ns, fp, live, tokens, maxGap):
+		c.skip("covered_chain", tokens, trigger, maxGap)
 		return
 	}
 	c.mu.Lock()
@@ -501,7 +562,7 @@ func (c *cache) save(ctx context.Context, r *route, fp string, live []string, to
 		bpt = 32 << 10
 	}
 	if !c.files.Reserve(int64(tokens) * bpt) {
-		c.skip("no_room", tokens)
+		c.skip("no_room", tokens, trigger, maxGap)
 		return
 	}
 	t0 := time.Now()
@@ -568,9 +629,11 @@ func (c *cache) restore(ctx context.Context, r *route, e store.Entry, t *ticket)
 		}
 	}
 	d := time.Since(t0)
+	t.restoreMs = d.Milliseconds()
 	if err != nil {
 		kind := engine.ErrorKind(err)
 		c.m.failures.WithLabelValues("restore", kind).Inc()
+		t.restoreNotFound = kind == "not_found"
 		c.log.Warn("restore failed; reading fresh", "route", r.id, "tokens", e.Tokens, "ms", d.Milliseconds(),
 			"reason", kind, "err", err)
 		if kind == "not_found" || kind == "invalid" || kind == "io" { // one it had no RAM for stays
@@ -660,7 +723,7 @@ func (c *cache) idleSave(seq uint64) {
 		return
 	}
 	if queued > 0 {
-		c.skip("queue_busy", est)
+		c.skip("queue_busy", est, "idle", 0)
 		return
 	}
 	if st, err := r.eng.Status(c.ctx); err == nil && !c.restarted(r, st) {
@@ -676,7 +739,7 @@ func (c *cache) idleSave(seq uint64) {
 			tokens = est
 		}
 		if c.pol.MaxIdleSaveTokens > 0 && tokens > c.pol.MaxIdleSaveTokens {
-			c.skip("idle_too_long", tokens)
+			c.skip("idle_too_long", tokens, "idle", 0)
 			return
 		}
 		c.save(c.ctx, r, fp, live, tokens, own, "idle")

@@ -4,6 +4,31 @@
 
 ### Added
 
+- **Chain-wide save gating**: before a save the store checks the whole key chain, not only the last key. A checkpoint
+  indexed for any ancestor key — no deeper than the conversation, on disk at its indexed size, within the trigger's
+  gap — makes the save a `covered_chain` skip: writing 1.6 GB and 1.37 s to dodge ~0.5 s of prefill was the measured
+  waste (795 saves, 1.276 TB, 47-min turnover). The gap is `max(--regrow-tokens, tokens × --save-min-gap-pct / 100)`
+  for switch and idle, `--yield-regrow-tokens` for a yield, which always loses the live slot. The root turn
+  (`--min-tokens/4`) and the compaction root still save; growth at exactly the gap saves.
+- New flags `--save-min-gap-pct` (`SAVE_MIN_GAP_PCT`, default 3) and `--yield-regrow-tokens` (`YIELD_REGROW_TOKENS`,
+  default 1024); negatives are refused at startup. The rollback knob is `--regrow-tokens 0 --save-min-gap-pct 0`
+  (chain gate off, exact-key gate tightens to exact match), `--yield-regrow-tokens 0` restores today's yield gate.
+- **Eviction by marginal value**: files go by value, not age. `score = (ΔT / sizeGiB) × role weight × decay` —
+  ΔT is the unique tokens a file adds over its nearest surviving chain ancestor, role weight 10 for the conversation
+  root, 3 for a tip, 1 for a turn-boundary prefix alias, decay `2^(−age / --evict-half-life-hours)`. The victim is
+  re-evaluated after every drop, so thinning a chain doubles its descendants' ΔT: the shared opening and the newest
+  fat tip survive longest, and 2 GiB of 100K-token forks yields to a 1.6 GiB fork point.
+- **Chain tracking**: `Commit` stores a defensive copy of the conversation's keys on the entry, `Load()` replays
+  `chain.jsonl` to restore each surviving line's chain (plus a descendant fallback for prefix entries whose own line
+  was dropped), and `Prune` compacts `chain.jsonl` once ≥ 100 tracked files have dropped.
+- **Split TTL**: the age pass runs first in `Prune()` — a turn-boundary prefix alias expires at
+  `--prefix-retention-hours` (48 h default, `0` = keep `--retention-days`), roots and tips keep `--retention-days`;
+  the size pass follows and evicts by score.
+- New flags `--prefix-retention-hours` (`PREFIX_RETENTION_HOURS`, default 48) and `--evict-half-life-hours`
+  (`EVICT_HALF_LIFE_HOURS`, default 8); negatives are refused at startup.
+- New metric `vram_mux_evicted_marginal_tokens_total{reason,kind}` (`kind` = `root`, `last_key`, `prefix_alias`,
+  `none` for non-score deletions); the `evict` log line carries `kind`, total `tokens`, `marginal_tokens` and the
+  `score` that ranked score evictions.
 - **The project is `vram-mux`** (module `github.com/frodosik/vram-mux`, command and binary `vram-mux`,
   `go install github.com/frodosik/vram-mux/cmd/vram-mux@latest`): the same proxy, named for what it does — multiplexing
   one GPU across engine processes. Flags, env vars, the session-file names `dc-*.session` and the keying salt are
@@ -27,6 +52,13 @@
 
 ### Changed
 
+- **Eviction ranks by marginal value**: `Prune`'s size pass replaces pure LRU with the score ranking above; the
+  oldest file is used only as the tie-break, so a stale prefix alias yields to a fresh tip.
+- **`vram_mux_re_prefill_tokens_total` counts the prompt estimate of a miss** (`len(body) / --body-divisor`), not the
+  number of chain keys: on `no_copy` and `restore_failed` it adds the tokens the engine re-reads, and 0 with
+  `--body-divisor 0`. Dashboards reading the old series see the corrected, larger numbers.
+- A skipped save logs `trigger` and `gap` next to `reason`, and `vram_mux_saves_skipped_total` gains the
+  `covered_chain` reason.
 - **The Prometheus namespace is `vram_mux_*`** — `vram_mux_files`, `vram_mux_bytes`, `vram_mux_max_bytes`,
   `vram_mux_requests_total{action}`, `vram_mux_saves_total`, `vram_mux_restores_total`,
   `vram_mux_swaps_total`, `vram_mux_resident_info{route,model}`, `vram_mux_queue_length` and the rest replace the
@@ -74,8 +106,37 @@
 - An oversized generation body is registered as engine-touching at admission (`inflight`/`seq`), the bookkeeping a
   keyed request pays: the idle save of the turn before it finds the card busy and steps out, instead of writing
   behind the request and holding the save lock for its length.
-
 ### Fixed
+
+- **A sleeping llama.cpp model no longer wedges admission (issue #1).** The router reports a preset whose
+  `--sleep-idle-seconds` released the weights and context as `sleeping`; the arbiter treated that as unloaded, posted
+  `/models/load` (400 `model is already running`) and then polled for `loaded` for the whole load timeout while the
+  request that would wake the model waited behind the admission. `sleeping` now counts as resident (the forwarded
+  request wakes the child), `Load` accepts it as a successful resident state, the cache drops the lost live
+  conversation, and a slot call answered 503 `not loaded` is recognised as unloaded so the wake-and-restore path can
+  run. Regression: `TestLlamaSleepingIsResidentAndLoadReturns`, `TestSleepingModelIsWokenByForwardedRequest`.
+- **A load refused by an engine that was not answering is no longer a false "GPU busy".** A swap unloaded the old
+  model, then `POST /models/load` failed with `dial tcp ...: connect: connection refused`; the arbiter kept the old
+  route as resident and the proxy answered 503 "the GPU is busy: ..." while the card was free. The arbiter now records
+  the card as idle after a successful unload, retries a transient engine-unreachable load for `--load-retry-s`
+  (200 s default), and reports a typed load failure whose 503 names the engine and the real cause. `resident_info`
+  clears every route when the card goes idle, so a reader (including the old wake-guard mitigation that raced a swap
+  and could load a second model) never sees a stale owner. Regression:
+  `TestTransientLoadFailureIsRetried`, `TestTransientLoadFailureExhausts`, `TestLoadRefusalLeavesCardIdle`,
+  `TestLoadFailureIsNotReportedAsGpuBusy`, `TestQueueIdleClearsResidentInfo`.
+- **A picked waiter whose client walks away no longer wedges the queue.** If another
+  waiter's `pick` marked it chosen (and the card busy) just before the client's context
+  was canceled, the cancel branch removed the waiter but left `busy` set; every later
+  request parked forever. It now clears the chosen/busy state and broadcasts. A load
+  retry that is interrupted returns the caller's `context.Canceled`/`DeadlineExceeded`,
+  not the last connection error. A sleeping llama route is skipped by `SaveLive` too, so
+  a swap away from it never wakes it for a slot save just before the unload. Regression:
+  `TestCanceledChosenWaiterReleasesTheCard`, `TestLoadRetryHonorsCancellation`,
+  `TestSleepingModelIsNotSavedOnSwap`.
+- **`Load()` keeps entries and prefixes disjoint**: the chain replay promotes an ancestor's entry to a prefix alias and
+  clears its last-key slot after the whole replay, so `Stats()`, the prompt-bound descent and the restart behave the
+  same before and after restart; a chain line naming a removed duplicate drops, its alias points at the surviving
+  entry, and a `Namespace: ""` line aliases only the legacy index until `Adopt` re-keys it.
 
 - **Every file the store tracks is unlinked when it leaves the index.** A conversation saved again past
   `--regrow-tokens` is keyed by the same last chain key with a longer token count, so `Commit` replaced the entry

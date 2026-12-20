@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -171,6 +172,21 @@ func restores(actions []string) (n int) {
 	return n
 }
 
+// counterTotal reads a label-less counter from the harness's registry.
+func counterTotal(t *testing.T, reg *prometheus.Registry, name string) float64 {
+	t.Helper()
+	g, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range g {
+		if mf.GetName() == name && len(mf.GetMetric()) > 0 {
+			return mf.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	return -1
+}
+
 func saves(actions []string) (n int) {
 	for _, a := range actions {
 		if strings.HasPrefix(a, "save ") {
@@ -239,6 +255,9 @@ func TestSavesOnlyWhatWouldBeLost(t *testing.T) {
 
 func TestIdleSave(t *testing.T) {
 	e := setup(t, 50*time.Millisecond, 64<<20)
+	// Full chain-wide gate off: this test asserts the saves fire at sub-gap
+	// growth (22,000 past the 20,000 file), so the chain gate must not skip them.
+	e.p.cache.pol.RegrowTokens, e.p.cache.pol.SaveMinGapPct, e.p.cache.pol.YieldRegrowTokens = 0, 0, 0
 	e.f.Set(20000, 0)
 	e.turn("A", 1)
 	e.turn("A", 2) // a quick next turn cancels the first idle save
@@ -522,6 +541,90 @@ func TestColdEngineIsLoadedThenRestored(t *testing.T) {
 	want(t, "the turn after the restore", e.turn("A", 3), actContinue)
 }
 
+// The request line attributes prepare's cost to its sub-phases, so a slow
+// prepare is explained without correlating a second log.
+func TestRequestLineAttributesPrepareSubPhases(t *testing.T) {
+	e := setup(t, 50*time.Millisecond, 64<<20)
+	e.f.Set(20000, 0)
+	e.turn("A", 1)
+	eventually(t, "A's file", func() bool { return e.files() == 1 })
+	e.f.Take()
+	e.f.Update(func(f *stratatest.Fake) { f.Unloaded, f.Loaded = true, false; f.SlotDelay = 80 * time.Millisecond })
+	want(t, "a cold engine with the file on disk", e.turn("A", 2), actDisk)
+	e.f.Update(func(f *stratatest.Fake) { f.SlotDelay = 0 })
+
+	var line map[string]any
+	for _, l := range strings.Split(e.logs.String(), "\n") {
+		if strings.Contains(l, `"action":"disk"`) {
+			if err := json.Unmarshal([]byte(l), &line); err != nil {
+				t.Fatalf("request line: %v", err)
+			}
+		}
+	}
+	if line == nil {
+		t.Fatal("no request line logged")
+	}
+	if got, _ := line["restore_ms"].(float64); got < 80 {
+		t.Errorf("restore_ms=%v: the 80ms restore delay is not attributed", got)
+	}
+	for _, k := range []string{"status_ms", "save_ms", "save_wait_ms", "acquire_ms"} {
+		if _, ok := line[k].(float64); !ok {
+			t.Errorf("%s missing from the request line", k)
+		}
+	}
+}
+
+// A 404 from the engine means the file was evicted between Lookup and the
+// engine call: prepare retries once with the next file the index owns, so a
+// race with Prune costs one extra attempt, not a full prefill. The body is big
+// and the token count over the RAM budget so the switch saves to disk (a parked
+// conversation never writes a file) and the prefix aliases pass the estimate
+// filter; a small body would only ever hit the exact last key.
+func TestRestoreNotFoundRetriesTheNextFile(t *testing.T) {
+	e := setup(t, 50*time.Millisecond, 64<<20)
+	big := func(turns int) string {
+		msgs := []string{fmt.Sprintf(`{"role":"system","content":"%s"}`, strings.Repeat("word ", 104000))}
+		for i := 0; i < turns; i++ {
+			if i > 0 {
+				msgs = append(msgs, fmt.Sprintf(`{"role":"assistant","content":"answer-text-%d"}`, i))
+			}
+			msgs = append(msgs, fmt.Sprintf(`{"role":"user","content":"u%d"}`, i))
+		}
+		return `{"stream":true,"messages":[` + strings.Join(msgs, ",") + `]}`
+	}
+	// Tokens grow per turn: a fixed count makes every boundary "covered" by the
+	// first file (gap under RegrowTokens) and no later file is ever saved.
+	e.f.Set(100000, 0) // over the 3.5 GiB RAM budget: switches save to disk, not RAM
+	e.post(context.Background(), "/v1/chat/completions", big(1))
+	eventually(t, "the first file", func() bool { return e.files() >= 1 })
+	e.f.Set(108192, 0)
+	e.post(context.Background(), "/v1/chat/completions", big(2))
+	e.post(context.Background(), "/v1/chat/completions", conversation("B", 1)) // switch: saves A at the u1 boundary
+	eventually(t, "the switch save", func() bool { return e.files() >= 2 })
+	e.f.Set(116384, 0)
+	e.post(context.Background(), "/v1/chat/completions", big(3)) // restores via the u1 alias
+	e.f.Set(124576, 0)
+	e.post(context.Background(), "/v1/chat/completions", big(4))
+	e.post(context.Background(), "/v1/chat/completions", conversation("B", 2)) // switch: saves A at the u3 boundary
+	eventually(t, "the second switch save", func() bool { return e.files() >= 3 })
+	e.f.Take()
+	e.f.Update(func(f *stratatest.Fake) { f.SlotStatus = 404 })
+	if status, _ := e.post(context.Background(), "/v1/chat/completions", big(5)); status != 200 {
+		t.Fatalf("the evicted-file turn: status %d", status)
+	}
+	want(t, "the evicted-file turn", e.last(), "miss")
+	if n := restores(e.f.Take()); n != 2 {
+		lines := strings.Split(strings.TrimSpace(e.logs.String()), "\n")
+		for i := len(lines) - 6; i < len(lines); i++ {
+			if i >= 0 {
+				t.Logf("log: %s", lines[i])
+			}
+		}
+		t.Errorf("%d restore attempts after a 404: want the retry of the next file", n)
+	}
+	e.f.Update(func(f *stratatest.Fake) { f.SlotStatus = 0 })
+}
+
 // The arbiter loads a cold engine on admission, so the cache never sees a route
 // that is resident with nothing loaded: the load is explicit, and the request is
 // forwarded after it.
@@ -658,7 +761,7 @@ func TestRestoreFailure(t *testing.T) {
 	if e.files() != 2 {
 		t.Error("a file Strata had no RAM for was deleted")
 	}
-	e.f.Update(func(f *stratatest.Fake) { f.SlotKind = "invalid" })
+	e.f.Update(func(f *stratatest.Fake) { f.SlotStatus, f.SlotKind = 400, "invalid" }) // a real rejection: a non-zero status
 	e.turn("B", 2)
 	if e.files() != 1 {
 		t.Error("a file Strata rejects was kept")
@@ -1359,6 +1462,10 @@ func TestCacheSaveKeepsTheFolderMatchingTheIndex(t *testing.T) {
 	e.f.Update(func(f *stratatest.Fake) { f.SaveBytes = 200000 })
 	c := e.p.cache
 	c.pol.MinTokens = 10 // the conversation is short; the cap is the point
+	// Full chain-wide gate off: this test asserts every turn-boundary save fires,
+	// sub-gap growth included. Chain-gate off needs RegrowTokens 0 too, which
+	// tightens the exact-key gate to exact-match.
+	c.pol.RegrowTokens, c.pol.SaveMinGapPct, c.pol.YieldRegrowTokens = 0, 0, 0
 	r := c.route("strata/test-model")
 	e.turn("A", 1) // the route learns its fingerprint
 	if r.fp == "" {
@@ -1387,5 +1494,253 @@ func TestCacheSaveKeepsTheFolderMatchingTheIndex(t *testing.T) {
 	}
 	if n, _ := e.st.Stats(); n < 2 {
 		t.Errorf("%d files, want the newest turn boundaries kept under the cap", n)
+	}
+}
+
+// re_prefill_tokens_total counts the prompt estimate of a miss, not the number of
+// chain keys: the engine re-reads the whole prompt, and growth skipped by the
+// gate is paid inside successful restores, so the counter must stay flat under
+// gating. BodyDivisor 0 records 0.
+func TestPrefillCountsThePromptEstimate(t *testing.T) {
+	e := setup(t, 0, 64<<20)
+	e.f.Set(0, 0) // a cold engine: nothing is live
+	body := conversation("A", 20)
+	if status, _ := e.post(context.Background(), "/v1/chat/completions", body); status != 200 {
+		t.Fatal("the cold request did not answer")
+	}
+	want := len(body) / 4 // the BodyDivisor 4 estimate
+	got := int(counterTotal(t, e.p.cache.m.registry(), "vram_mux_re_prefill_tokens_total"))
+	if got != want {
+		t.Errorf("prefill counted %d tokens, want the body estimate %d", got, want)
+	}
+	if n, ok := e.p.cache.keys.keys("/v1/chat/completions", []byte(body)); ok && got == len(n) {
+		t.Errorf("prefill counted the %d chain keys, not the prompt estimate", len(n))
+	}
+	// BodyDivisor 0: no estimate, so the miss adds 0.
+	e.p.cache.pol.BodyDivisor = 0
+	if status, _ := e.post(context.Background(), "/v1/chat/completions", conversation("B", 20)); status != 200 {
+		t.Fatal("the second cold request did not answer")
+	}
+	if got := int(counterTotal(t, e.p.cache.m.registry(), "vram_mux_re_prefill_tokens_total")); got != want {
+		t.Errorf("prefill grew to %d with BodyDivisor 0, want it to stay %d", got, want)
+	}
+	// restore_failed is a miss too: the engine rejects the file, and the prompt
+	// estimate of the request that tried to restore it is added.
+	e.p.cache.pol.BodyDivisor = 4
+	r := e.p.cache.route("strata/test-model")
+	e.turn("F", 1) // the route learns its fingerprint
+	if r.fp == "" {
+		t.Fatal("the route learned no fingerprint")
+	}
+	r.bpt = minBPT
+	e.p.cache.pol.MinTokens = 10
+	e.f.Set(20, 0)
+	keysF, ok := e.p.cache.keys.keys("/v1/chat/completions", []byte(conversation("F", 1)))
+	if !ok {
+		t.Fatal("F is not keyed")
+	}
+	e.p.cache.save(context.Background(), r, r.fp, keysF[:1], 20, 20, "idle") // a file indexed at the system key
+	before := int(counterTotal(t, e.p.cache.m.registry(), "vram_mux_re_prefill_tokens_total"))
+	// A fork: the chain shares the system key with the saved file, diverges at the
+	// first user message, so it is not in RAM and tries to restore the file at the
+	// shared key. The engine rejects the restore (a rejection needs a non-zero
+	// SlotStatus; SlotKind alone answers 200), so the request is a miss.
+	fork := `{"stream":true,"messages":[{"role":"system","content":"F"},{"role":"user","content":"z0"},{"role":"user","content":"z1"}]}`
+	e.f.Update(func(f *stratatest.Fake) { f.SlotStatus, f.SlotKind = 400, "invalid" }) // the engine rejects the restore
+	e.f.Set(0, 0)
+	if status, _ := e.post(context.Background(), "/v1/chat/completions", fork); status != 200 {
+		t.Fatal("the fork request did not answer")
+	}
+	if got := int(counterTotal(t, e.p.cache.m.registry(), "vram_mux_re_prefill_tokens_total")); got != before+len(fork)/4 {
+		t.Errorf("prefill after restore_failed: %d, want %d", got, before+len(fork)/4)
+	}
+}
+
+// The trigger-aware chain-wide gate: switch, idle, and any unknown trigger share
+// the base floor that scales with context length; a yield uses the tighter
+// YieldRegrowTokens, and 0 means the exact-key gate is the only gate. A skip
+// logs reason, trigger, and gap. The root turn and the compaction root save.
+func TestChainWideSaveGating(t *testing.T) {
+	e := setup(t, 0, 64<<20)
+	c := e.p.cache
+	r := c.route("strata/test-model")
+	e.turn("A", 1) // the route learns its fingerprint
+	if r.fp == "" {
+		t.Fatal("the route learned no fingerprint")
+	}
+	r.bpt = minBPT
+	c.pol.MinTokens = 1000         // small conversations, small files: the gate is the point
+	c.pol.YieldRegrowTokens = 1024 // the production yield default
+	ctx := context.Background()
+	save := func(name string, turns, tokens int, trigger string) {
+		keys, ok := c.keys.keys("/v1/chat/completions", []byte(conversation(name, turns)))
+		if !ok {
+			t.Fatalf("%s/%d: the body is not keyed", name, turns)
+		}
+		c.save(ctx, r, r.fp, keys, tokens, tokens, trigger)
+	}
+	// Turn 1: no ancestor, the save runs.
+	save("A", 1, 1000, "idle")
+	if e.files() != 1 {
+		t.Fatalf("%d files, want the first save", e.files())
+	}
+	// A switch 300 tokens past the checkpoint: the chain gate skips it.
+	save("A", 2, 1300, "switch")
+	if e.files() != 1 {
+		t.Fatalf("%d files: the 300-token growth was saved inside the 4,096 gap", e.files())
+	}
+	logs := e.logs.String()
+	if !strings.Contains(logs, `"reason":"covered_chain"`) || !strings.Contains(logs, `"trigger":"switch"`) || !strings.Contains(logs, `"gap":4096`) {
+		t.Errorf("the skip log: %s, want reason covered_chain, trigger switch, gap 4096", logs)
+	}
+	// Growth exactly at the gap saves: the rule is growth < maxGap.
+	save("A", 3, 5096, "switch")
+	if e.files() != 2 {
+		t.Fatalf("%d files, want the == maxGap growth saved", e.files())
+	}
+	// A yield uses the tighter gap: 300 skip, then 1,500 save.
+	save("A", 4, 5396, "yield")
+	if e.files() != 2 {
+		t.Fatalf("%d files: a 300-token yield was saved inside the 1,024 gap", e.files())
+	}
+	if !strings.Contains(e.logs.String(), `"trigger":"yield"`) || !strings.Contains(e.logs.String(), `"gap":1024`) {
+		t.Error("the yield skip must log trigger yield and gap 1024")
+	}
+	save("A", 5, 6596, "yield")
+	if e.files() != 3 {
+		t.Fatalf("%d files, want the 1,500-token yield saved", e.files())
+	}
+	// An unknown trigger gets the base gap bucket.
+	save("A", 6, 6896, "test")
+	if e.files() != 3 {
+		t.Fatalf("%d files, want the 300-token growth on the test trigger skipped", e.files())
+	}
+	if !strings.Contains(e.logs.String(), `"trigger":"test"`) {
+		t.Error("the unknown trigger must be logged")
+	}
+	save("A", 7, 10992, "test")
+	if e.files() != 4 {
+		t.Fatalf("%d files, want the 4,096-token growth saved", e.files())
+	}
+	// The percent scales the floor: at 5,120 tokens the gap is 153, not 100.
+	c.pol.RegrowTokens, c.pol.SaveMinGapPct = 100, 3
+	save("C", 1, 5000, "switch")
+	if e.files() != 5 {
+		t.Fatalf("%d files, want the first C save", e.files())
+	}
+	save("C", 2, 5120, "switch")
+	if !strings.Contains(e.logs.String(), `"gap":153`) {
+		t.Error("the 5,120-token gap must be 5120 * 3 / 100 = 153")
+	}
+	if e.files() != 5 {
+		t.Fatalf("%d files, want the 120-token C growth skipped at the scaled gap", e.files())
+	}
+	// SaveMinGapPct 0 leaves the base floor, and 120 is past 100.
+	c.pol.SaveMinGapPct = 0
+	save("C", 2, 5120, "switch")
+	if e.files() != 6 {
+		t.Fatalf("%d files, want the growth saved at the base floor", e.files())
+	}
+	// YieldRegrowTokens 0: on a yield the exact-key gate is the only gate.
+	c.pol.YieldRegrowTokens = 0
+	save("D", 1, 5000, "idle")
+	save("D", 2, 5300, "yield")
+	if e.files() != 8 {
+		t.Fatalf("%d files, want the 300-token yield saved with the chain gate off", e.files())
+	}
+	// The root turn at MinTokens/4 on two keys is the shared opening, and the
+	// compaction root past the gap saves.
+	save("E", 1, 250, "idle")
+	if e.files() != 9 {
+		t.Fatalf("%d files, want the 250-token root saved", e.files())
+	}
+	save("E", 2, 20000, "idle")
+	if e.files() != 10 {
+		t.Fatalf("%d files, want the compaction root past the gap saved", e.files())
+	}
+	// The exact-key gate runs before the chain gate: a file at the conversation's
+	// last key within RegrowTokens skips as on_disk, and the chain gate never sees
+	// the growth.
+	c.pol.RegrowTokens, c.pol.SaveMinGapPct, c.pol.YieldRegrowTokens = 4096, 0, 0
+	save("A", 9, 20000, "switch") // the first file at A/9's last key
+	mark := len(e.logs.String())
+	save("A", 9, 21500, "switch") // 1,500 past the same last key, inside the 4,096 window
+	tail := e.logs.String()[mark:]
+	if !strings.Contains(tail, `"reason":"on_disk"`) {
+		t.Errorf("the exact-key growth must skip as on_disk: %s", tail)
+	}
+	if strings.Contains(tail, `"reason":"covered_chain"`) {
+		t.Error("the chain gate must not run when the exact-key gate wins")
+	}
+	if e.files() != 11 {
+		t.Errorf("%d files, want 11: the on_disk skip must not write", e.files())
+	}
+}
+
+// The idle cap runs before the chain gate: an idle save past MaxIdleSaveTokens
+// is idle_too_long, never covered_chain.
+func TestIdleCapRunsBeforeTheChainGate(t *testing.T) {
+	e := setup(t, 50*time.Millisecond, 64<<20)
+	e.p.cache.pol.MaxIdleSaveTokens = 1000
+	e.f.Set(1300, 0)
+	e.turn("A", 100) // the body estimate is past the cap
+	eventually(t, "the idle save past the cap is skipped",
+		func() bool { return strings.Contains(e.logs.String(), `"reason":"idle_too_long"`) })
+	logs := e.logs.String()
+	if !strings.Contains(logs, `"trigger":"idle"`) || !strings.Contains(logs, `"gap":0`) {
+		t.Error(`the idle_too_long line lacks trigger=idle and gap=0`)
+	}
+	if strings.Contains(logs, `"reason":"covered_chain"`) {
+		t.Error("the chain gate ran before the idle cap")
+	}
+	if e.files() != 0 {
+		t.Errorf("%d files: the idle save past the cap ran", e.files())
+	}
+}
+
+// The marginal-token metric carries the deleted file's role: score evictions
+// report their role and unique tokens, non-score deletions — the age pass, a
+// superseded write — land on kind "none" with zero, so a TTL death never reads
+// as tokens destroyed by eviction.
+func TestEvictedMarginalMetric(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewMetrics(reg)
+	m.Evicted(store.EvictEvent{Reason: "size", Kind: "prefix_alias", Bytes: 1 << 30, MarginalTokens: 4000, TotalTokens: 11300})
+	m.Evicted(store.EvictEvent{Reason: "age", Bytes: 100, TotalTokens: 20000})
+	m.Evicted(store.EvictEvent{Reason: "superseded", Bytes: 1 << 30})
+	got := map[string]float64{}
+	ms, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range ms {
+		if mf.GetName() != "vram_mux_evicted_marginal_tokens_total" {
+			continue
+		}
+		for _, mtr := range mf.GetMetric() {
+			key := ""
+			for _, l := range mtr.GetLabel() {
+				key += l.GetName() + "=" + l.GetValue() + " "
+			}
+			got[key] = mtr.GetCounter().GetValue()
+		}
+	}
+	for k, want := range map[string]float64{
+		"kind=prefix_alias reason=size ": 4000,
+		"kind=none reason=age ":          0,
+		"kind=none reason=superseded ":   0,
+	} {
+		if got[k] != want {
+			t.Errorf("%s marginal %v, want %v", k, got[k], want)
+		}
+	}
+	if len(got) != 3 {
+		t.Errorf("marginal series %v, want exactly the three above", got)
+	}
+	// The file-count and byte counters keep the same reason labels as before.
+	for r, want := range map[string]float64{"size": 1, "age": 1, "superseded": 1} {
+		if v := counterValue(t, reg, "vram_mux_evictions_total", "reason", r); v != want {
+			t.Errorf("evictions{reason=%q} %v, want %v", r, v, want)
+		}
 	}
 }

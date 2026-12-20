@@ -136,9 +136,16 @@ func (m *llamaMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, `{"error":"the model does not fit in VRAM"}`)
 			return
 		}
-		// the router answers at once; the instance starts in the background
+		// the router answers at once; the instance starts in the background.
+		// A sleeping instance is still running: POST /models/load answers the
+		// same 400 "model is already running" as a loaded one.
 		want := modelName(raw)
 		for i := range m.models {
+			if m.models[i].id == want && m.models[i].value == "sleeping" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"code":400,"message":"model is already running"}}`)
+				return
+			}
 			if m.models[i].id == want && !m.loadStays {
 				m.models[i].value = "loaded"
 			}
@@ -197,12 +204,19 @@ func TestLlamaStatus(t *testing.T) {
 	if st, err := e.Status(ctx); err != nil || st != (Status{Loaded: true}) {
 		t.Errorf("status of a loaded preset %+v %v", st, err)
 	}
+	// a sleeping model is still resident: the next request wakes it. It is not
+	// "unloaded", and the arbiter must not wait for a load that cannot happen.
+	m.update(func(m *llamaMock) { m.models[0].value = "sleeping" })
+	if st, err := e.Status(ctx); err != nil || !st.Loaded || !st.Sleeping {
+		t.Errorf("status of a sleeping preset %+v %v", st, err)
+	}
+	m.update(func(m *llamaMock) { m.models[0].value = "unloaded" })
 	// a preset the router does not have is an error, not a loaded model
 	e2 := NewLlama(Options{ID: "llama/no-such-model", Model: "no-such-model", Base: srv.URL})
 	if st, err := e2.Status(ctx); err == nil || st.Loaded {
 		t.Errorf("a preset the router does not have: %+v %v", st, err)
 	}
-	if reqs := m.requests(); len(reqs) != 3 || reqs[0].method != http.MethodGet || reqs[0].path != "/models" {
+	if reqs := m.requests(); len(reqs) != 4 || reqs[0].method != http.MethodGet || reqs[0].path != "/models" {
 		t.Errorf("status reads: %q", reqs)
 	}
 }
@@ -334,6 +348,10 @@ func TestLlamaIsUnloaded(t *testing.T) {
 	if _, _, err := e.Restore(ctx, "dc-abc-123.session"); !e.IsUnloaded(err) {
 		t.Errorf("a 404 read as not unloaded: %v", err)
 	}
+	m.update(func(m *llamaMock) { m.slotStatus, m.slotErr = http.StatusServiceUnavailable, "model is not loaded" })
+	if _, _, err := e.Restore(ctx, "dc-abc-123.session"); !e.IsUnloaded(err) {
+		t.Errorf("a 503 not-loaded read as unloaded: %v", err)
+	}
 	m.update(func(m *llamaMock) { m.slotStatus, m.slotErr = http.StatusBadRequest, "model is loaded in slot 1" })
 	if _, _, err := e.Restore(ctx, "dc-abc-123.session"); e.IsUnloaded(err) {
 		t.Errorf("a loaded model read as unloaded: %v", err)
@@ -443,6 +461,27 @@ func TestLlamaLoadOfARunningModelIsASuccess(t *testing.T) {
 	m.update(func(m *llamaMock) { m.loadBusy = true })
 	if err := e.Load(context.Background()); err != nil {
 		t.Errorf("a model already running: %v", err)
+	}
+}
+
+// A sleeping instance is woken by the next generation request, not by
+// /models/load. Load must accept "sleeping" as resident instead of polling for
+// "loaded" until the load timeout: that poll was the stuck admission of #1.
+func TestLlamaSleepingIsResidentAndLoadReturns(t *testing.T) {
+	m := newLlamaMock()
+	srv := httptest.NewServer(m)
+	defer srv.Close()
+	e := NewLlama(Options{ID: "llama/Swift-27B", Model: "Swift-27B", Base: srv.URL, Timeout: time.Second})
+	m.update(func(m *llamaMock) { m.models[0].value = "sleeping" })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := e.Load(ctx); err != nil {
+		t.Fatalf("Load of a sleeping model must return at once: %v", err)
+	}
+	reqs := m.requests()
+	if len(reqs) != 2 || reqs[0].path != "/models/load" || reqs[1].path != "/models" {
+		t.Errorf("requests %q: want the load call and one status read", reqs)
 	}
 }
 

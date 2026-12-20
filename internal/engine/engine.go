@@ -9,7 +9,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -51,10 +55,42 @@ const UnloadedMessage = "not loaded"
 // ContainsUnloaded reports whether a message says the model is not resident.
 func ContainsUnloaded(s string) bool { return strings.Contains(strings.ToLower(s), UnloadedMessage) }
 
+// IsTransient reports whether a load error is the engine process not answering
+// yet (connection refused, a dropped connection, a read timeout), not the engine
+// refusing the model. A transient load failure is worth retrying: the router or
+// child server may still be starting or restarting. An HTTP refusal carries the
+// engine's own answer and is not retried here.
+func IsTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var se *SlotError
+	if errors.As(err, &se) {
+		return false
+	}
+	// A dropped response body or a truncated JSON answer is not wrapped in a
+	// net.Error; it is still the connection failing mid-flight.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		var ne net.Error
+		return errors.As(ue.Err, &ne)
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
 // Status is what a backend reports between requests.
 type Status struct {
 	Started    int64 // when the server started (unix seconds), 0 unknown
-	Loaded     bool  // the model is resident
+	Loaded     bool  // the model can accept a request now (a sleeping model wakes on the request)
+	Sleeping   bool  // the model is resident but asleep: it holds no weights or context, a request wakes it
 	LiveTokens int   // tokens the engine holds for the last request's conversation
 }
 

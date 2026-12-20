@@ -35,7 +35,7 @@ type modelEntry struct {
 	ID     string   `json:"id"`
 	Args   []string `json:"args"`
 	Status struct {
-		Value    string   `json:"value"` // "unloaded", "loading", "loaded"
+		Value    string   `json:"value"` // "unloaded", "loading", "loaded", "sleeping"
 		Args     []string `json:"args"`
 		Failed   bool     `json:"failed"`
 		ExitCode int      `json:"exit_code"`
@@ -44,12 +44,23 @@ type modelEntry struct {
 
 // Status reads GET /models: it is the only endpoint that reports a model without
 // loading it. The router gives no start time and no live token count.
+//
+// "sleeping" is a resident model whose weights and context were released by
+// --sleep-idle-seconds: its child is still running and the next request wakes
+// it (llama.cpp server-models.cpp: ensure_model_ready returns false for
+// SLEEPING, "child is sleeping but still running; new request will wake it up").
+// Treating it as unloaded makes the arbiter POST /models/load, which answers
+// 400 "model is already running", and then poll for "loaded" for the whole load
+// timeout while the request that would wake it waits behind the admission.
+// Sleeping therefore counts as loaded for admission, and carries Sleeping so
+// callers know the context (KV) is gone.
 func (l *Llama) Status(ctx context.Context) (Status, error) {
 	e, err := l.entry(ctx)
 	if err != nil {
 		return Status{}, err
 	}
-	return Status{Loaded: e.Status.Value == "loaded"}, nil
+	sleeping := e.Status.Value == "sleeping"
+	return Status{Loaded: e.Status.Value == "loaded" || sleeping, Sleeping: sleeping}, nil
 }
 
 // Fingerprint is the model name and the args the router starts it with. GET
@@ -172,6 +183,11 @@ func (l *Llama) waitLoaded(ctx context.Context) error {
 		switch {
 		case e.Status.Value == "loaded":
 			return nil
+		case e.Status.Value == "sleeping":
+			// The instance exists and a request wakes it. Load must not wait for
+			// "loaded": only a generation does, and that is the request about to
+			// be forwarded.
+			return nil
 		case e.Status.Failed:
 			return fmt.Errorf("engine: %s failed to start (exit code %d)", l.cl.model, e.Status.ExitCode)
 		}
@@ -218,14 +234,15 @@ type message struct {
 }
 
 // IsUnloaded reports whether the router refused a slot call because the model is
-// not resident: a 400 saying "model is not running", or a 404 for a model the
-// router does not know.
+// not resident: a 400 saying "model is not running", a 503 saying "not loaded",
+// or a 404 for a model the router does not know.
 func (l *Llama) IsUnloaded(err error) bool {
 	var se *SlotError
 	if !errors.As(err, &se) {
 		return false
 	}
 	return se.Status == http.StatusNotFound ||
+		se.Status == http.StatusServiceUnavailable && ContainsUnloaded(se.Message) ||
 		se.Status == http.StatusBadRequest && strings.Contains(strings.ToLower(se.Message), "model is not running")
 }
 

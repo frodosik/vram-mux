@@ -1,9 +1,12 @@
 package store
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,17 +42,18 @@ func newStore(t *testing.T, maxBytes, free int64) (*Store, string, map[string]in
 	dir := t.TempDir()
 	evicted := map[string]int{}
 	s := New(Options{Dir: dir, MaxBytes: maxBytes, MaxAge: 7 * 24 * time.Hour, MinFree: 100,
-		OnEvict:   func(why string, _ int64) { evicted[why]++ },
+		OnEvict:   func(ev EvictEvent) { evicted[ev.Reason]++ },
 		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 		FreeSpace: func(string) (int64, error) { return free, nil }})
 	return s, dir, evicted
 }
 
 // diskFiles is the folder as the disk reports it: every regular dc-*.session
-// whose name the store can index, by name and size. chain.jsonl, the engine's
-// temporaries, and files of other programs are not the store's. A dc-*.session
-// whose name the store cannot index is listed in unparseable: Load deletes
-// those, so one surviving means the index never owned it.
+// whose name the store can index, by name, plus its sidecars, by total size.
+// chain.jsonl, the engine's temporaries, and files of other programs are not
+// the store's. A dc-*.session whose name the store cannot index, and a sidecar
+// whose manifest is missing, is listed in unparseable: Load deletes those, so
+// one surviving means the index never owned it.
 func diskFiles(t *testing.T, dir string) (map[string]int64, []string) {
 	t.Helper()
 	ents, err := os.ReadDir(dir)
@@ -58,6 +62,11 @@ func diskFiles(t *testing.T, dir string) (map[string]int64, []string) {
 		return map[string]int64{}, nil
 	}
 	disk, unparseable := map[string]int64{}, []string(nil)
+	type sidecarSet struct {
+		bytes int64
+		names []string
+	}
+	sidecars := map[string]sidecarSet{}
 	for _, d := range ents {
 		name := d.Name()
 		info, err := d.Info()
@@ -65,6 +74,12 @@ func diskFiles(t *testing.T, dir string) (map[string]int64, []string) {
 			continue
 		}
 		if !strings.HasPrefix(name, "dc-") || !strings.HasSuffix(name, ".session") {
+			if base, ok := sidecarBase(name); ok {
+				set := sidecars[base]
+				set.bytes += info.Size()
+				set.names = append(set.names, name)
+				sidecars[base] = set
+			}
 			continue
 		}
 		if _, _, _, m := splitName(name); m == nil {
@@ -73,18 +88,30 @@ func diskFiles(t *testing.T, dir string) (map[string]int64, []string) {
 		}
 		disk[name] = info.Size()
 	}
+	for base, set := range sidecars {
+		if _, ok := disk[base]; !ok {
+			unparseable = append(unparseable, set.names...)
+			continue
+		}
+		disk[base] += set.bytes
+	}
 	return disk, unparseable
+}
+
+// trackedFile is one indexed entry's counted total and its manifest size.
+type trackedFile struct {
+	total, manifest int64
 }
 
 // trackedNames is the index as the store reports it: one entry per file it owns,
 // the last-key entries in entries and the turn-boundary files held by the prefix
 // index, deduped.
-func trackedNames(s *Store) map[string]int64 {
+func trackedNames(s *Store) map[string]trackedFile {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := map[string]int64{}
+	out := map[string]trackedFile{}
 	for _, e := range s.all() {
-		out[e.Name()] = e.Size
+		out[e.Name()] = trackedFile{e.Size, e.manifestSize()}
 	}
 	return out
 }
@@ -107,14 +134,17 @@ func assertDiskMatchesStats(t *testing.T, dir string, s *Store) {
 			t.Errorf("orphan: %s (%d bytes) is on disk and not in the index", name, size)
 		}
 	}
-	for name, size := range index {
+	for name, tf := range index {
 		info, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
 			t.Errorf("%s is in the index and not on disk: %v", name, err)
 			continue
 		}
-		if info.Size() != size {
-			t.Errorf("%s: the index counts %d bytes, disk has %d", name, size, info.Size())
+		if info.Size() != tf.manifest {
+			t.Errorf("%s: manifest is %d bytes, the index counts %d", name, info.Size(), tf.manifest)
+		}
+		if size, ok := disk[name]; !ok || size != tf.total {
+			t.Errorf("%s: the index counts %d bytes, disk has %d", name, tf.total, size)
 		}
 	}
 	var bytes int64
@@ -196,6 +226,126 @@ func TestLoadCleansUp(t *testing.T) {
 	if n, _ := s.Stats(); n != 1 {
 		t.Errorf("%d files indexed, want 1", n)
 	}
+}
+
+func TestLoadAccountsSidecarsAndEvictsThemWithTheSession(t *testing.T) {
+	s, dir, evicted := newStore(t, 300, 1<<40)
+	now := time.Now()
+	old, newer := name(1, 10000), name(2, 10000)
+	for _, f := range []struct {
+		name string
+		used time.Time
+	}{
+		{old, now.Add(-2 * time.Hour)},
+		{old + ".kv", now.Add(-2 * time.Hour)},
+		{old + ".ckpt.8192", now.Add(-2 * time.Hour)},
+		{newer, now.Add(-time.Hour)},
+		{newer + ".kv", now.Add(-time.Hour)},
+		{newer + ".ckpt.8192", now.Add(-time.Hour)},
+	} {
+		write(t, dir, f.name, 100, f.used)
+	}
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	assertDiskMatchesStats(t, dir, s)
+	if n, bytes := s.Stats(); n != 1 || bytes != 300 {
+		t.Errorf("indexed %d entries %d bytes, want 1 entry 300 bytes", n, bytes)
+	}
+	if evicted["size"] != 1 {
+		t.Errorf("evictions %v, want one sidecar-bearing session evicted", evicted)
+	}
+	for _, f := range []string{old, old + ".kv", old + ".ckpt.8192"} {
+		if exists(dir, f) {
+			t.Errorf("evicted session left %s on disk", f)
+		}
+	}
+	for _, f := range []string{newer, newer + ".kv", newer + ".ckpt.8192"} {
+		if !exists(dir, f) {
+			t.Errorf("surviving session lost %s", f)
+		}
+	}
+}
+
+func TestLoadRemovesOrphanSidecars(t *testing.T) {
+	s, dir, evicted := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	live, orphan := name(1, 10000), name(2, 10000)
+	write(t, dir, live, 100, now)
+	write(t, dir, live+".kv", 200, now)
+	write(t, dir, live+".ckpt.8192", 50, now)
+	write(t, dir, orphan+".kv", 200, now)
+	write(t, dir, orphan+".ckpt.8192", 50, now)
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	assertDiskMatchesStats(t, dir, s)
+	if evicted["orphan_sidecar"] != 1 {
+		t.Errorf("evictions %v, want the orphan sidecars removed", evicted)
+	}
+	for _, f := range []string{orphan, orphan + ".kv", orphan + ".ckpt.8192"} {
+		if exists(dir, f) {
+			t.Errorf("orphan %s stayed on disk", f)
+		}
+	}
+	if n, bytes := s.Stats(); n != 1 || bytes != 350 {
+		t.Errorf("indexed %d entries %d bytes, want 1 entry 350 bytes", n, bytes)
+	}
+}
+
+func TestCommitCountsAndRenamesSidecars(t *testing.T) {
+	s, dir, evicted := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	turn := []string{key(1), key(2)}
+	planned := name(2, 30000)
+	write(t, dir, planned, 300, now)
+	write(t, dir, planned+".kv", 700, now.Add(time.Second))
+	write(t, dir, planned+".ckpt.8192", 400, now.Add(2*time.Second))
+	e, err := s.Commit(ns, fp, turn, 30000, 30123)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Tokens != 30123 || e.Name() != name(2, 30123) {
+		t.Fatalf("commit renamed to %s/%d, want %s/30123", e.Name(), e.Tokens, name(2, 30123))
+	}
+	if e.SessionSize != 300 || e.Size != 1400 {
+		t.Errorf("commit counted manifest %d total %d, want 300 and 1400", e.SessionSize, e.Size)
+	}
+	for _, f := range []string{planned, planned + ".kv", planned + ".ckpt.8192"} {
+		if exists(dir, f) {
+			t.Errorf("rename left %s behind", f)
+		}
+	}
+	for _, f := range []string{e.Name(), e.Name() + ".kv", e.Name() + ".ckpt.8192"} {
+		if !exists(dir, f) {
+			t.Errorf("rename lost %s", f)
+		}
+	}
+	assertDiskMatchesStats(t, dir, s)
+	// A later save of the same key supersedes the old entry and every sidecar it
+	// owns; the new manifest and sidecars land at the count the engine reports.
+	planned = name(2, 40000)
+	write(t, dir, planned, 350, now.Add(time.Minute))
+	write(t, dir, planned+".kv", 650, now.Add(time.Minute))
+	e, err = s.Commit(ns, fp, turn, 40000, 30123)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evicted["superseded"] != 1 {
+		t.Errorf("evictions %v, want the superseded sidecar-bearing file dropped", evicted)
+	}
+	if e.Size != 1000 || e.SessionSize != 350 {
+		t.Errorf("superseding save counted manifest %d total %d, want 350 and 1000", e.SessionSize, e.Size)
+	}
+	for _, f := range []string{e.Name(), e.Name() + ".kv"} {
+		if !exists(dir, f) {
+			t.Errorf("superseding save lost %s", f)
+		}
+	}
+	if exists(dir, e.Name()+".ckpt.8192") {
+		t.Error("superseding save kept the old checkpoint sidecar")
+	}
+	assertDiskMatchesStats(t, dir, s)
 }
 
 func TestLoadIndexesLegacyNames(t *testing.T) {
@@ -1001,4 +1151,1001 @@ func TestAdoptCollisionOverTheSameKey(t *testing.T) {
 	if _, ok := s.Lookup(strata, fp, []string{key(1)}, 20000); !ok {
 		t.Error("the adopted file of key(1) is not found")
 	}
+}
+
+// reload is a fresh store on the same folder: Load indexes every file, replays
+// the chain, and prunes an over-cap total at startup.
+func reload(t *testing.T, dir string, maxBytes int64) *Store {
+	t.Helper()
+	s := New(Options{Dir: dir, MaxBytes: maxBytes, MaxAge: 7 * 24 * time.Hour, MinFree: 100,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), FreeSpace: func(string) (int64, error) { return 1 << 40, nil }})
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// The runtime invariant: Commit moves a superseded last-key entry to prefixes,
+// so entries (last-key checkpoints) and prefixes (turn-boundary aliases) never
+// share a key. Load rebuilds prefixes from chain.jsonl and must keep that
+// disjointness, not leave the ancestors in both maps.
+func TestRebuildChainsDisjoint(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	engineSave(t, s, dir, []string{key(1)}, 10000, 100, now)                                    // turn 1, K1 terminal
+	engineSave(t, s, dir, []string{key(1), key(2)}, 14000, 100, now.Add(time.Minute))           // turn 2
+	engineSave(t, s, dir, []string{key(1), key(2), key(3)}, 18000, 100, now.Add(2*time.Minute)) // turn 3
+	engineSave(t, s, dir, []string{key(1), key(2), key(4)}, 16000, 100, now.Add(3*time.Minute)) // fork from turn 2
+	for _, k := range []string{key(1), key(2)} {
+		if s.entries[ns+"/"+fp+"/"+k] != nil {
+			t.Errorf("%s: a superseded ancestor is in entries at runtime", k)
+		}
+	}
+	s2 := reload(t, dir, 1<<30)
+	assertDiskMatchesStats(t, dir, s2)
+	for _, k := range []string{key(1), key(2)} {
+		id := ns + "/" + fp + "/" + k
+		if s2.entries[id] != nil {
+			t.Errorf("%s: a superseded ancestor is a last-key entry after restart", k)
+		}
+		if s2.prefixes[id] == nil {
+			t.Errorf("%s: the turn boundary has no prefix alias after restart", k)
+		}
+	}
+	for _, k := range []string{key(3), key(4)} {
+		id := ns + "/" + fp + "/" + k
+		if s2.entries[id] == nil {
+			t.Errorf("%s: the last-key checkpoint is missing after restart", k)
+		}
+		if s2.prefixes[id] != nil {
+			t.Errorf("%s: a checkpoint is also a prefix alias after restart", k)
+		}
+	}
+}
+
+// Several subagent forks share one parent key, and the parent's own turn line is
+// in the replay too: deleting a promoted parent mid-replay would make a later
+// line look gone. Phase 2 clears the entries slot only after the whole replay.
+func TestSharedParentReplay(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	engineSave(t, s, dir, []string{key(1)}, 10000, 100, now)
+	engineSave(t, s, dir, []string{key(1), key(2)}, 14000, 100, now.Add(time.Minute)) // the shared parent boundary
+	engineSave(t, s, dir, []string{key(1), key(2), key(7)}, 15000, 100, now.Add(2*time.Minute))
+	engineSave(t, s, dir, []string{key(1), key(2), key(8)}, 16000, 100, now.Add(3*time.Minute))
+	engineSave(t, s, dir, []string{key(1), key(2), key(9)}, 17000, 100, now.Add(4*time.Minute))
+	s2 := reload(t, dir, 1<<30)
+	assertDiskMatchesStats(t, dir, s2)
+	if s2.entries[ns+"/"+fp+"/"+key(2)] != nil {
+		t.Error("the shared parent is a last-key entry after restart")
+	}
+	if s2.prefixes[ns+"/"+fp+"/"+key(2)] == nil {
+		t.Error("the shared parent boundary has no prefix alias after restart")
+	}
+	// Every line resolved: the parent's own turn is covered by its boundary file,
+	// and a new fork behind the parent finds it.
+	if !s2.Covered(ns, fp, []string{key(1), key(2)}, 14000) {
+		t.Error("the parent's own turn is not covered after restart")
+	}
+	if e, ok := s2.Lookup(ns, fp, []string{key(1), key(2), key(10)}, 14000); !ok || e.Name() != name(2, 14000) {
+		t.Errorf("a fork behind the parent: %+v %v, want %s", e, ok, name(2, 14000))
+	}
+}
+
+// The same folder answers the same questions before and after restart.
+func TestRestartParityIndex(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	engineSave(t, s, dir, []string{key(1)}, 3300, 100, now)
+	engineSave(t, s, dir, []string{key(1), key(2)}, 20000, 200, now.Add(time.Minute))
+	engineSave(t, s, dir, []string{key(1), key(2), key(3)}, 30000, 300, now.Add(2*time.Minute))
+	s2 := reload(t, dir, 1<<30)
+	// Lookup parity: a fork behind each boundary finds the same file on both.
+	for _, tr := range []struct {
+		keys   []string
+		tokens int
+		want   string
+	}{
+		{[]string{key(1), key(9)}, 3300, name(1, 3300)},
+		{[]string{key(1), key(2), key(9)}, 20000, name(2, 20000)},
+	} {
+		if e, ok := s.Lookup(ns, fp, tr.keys, tr.tokens); !ok || e.Name() != tr.want {
+			t.Errorf("before restart: %+v %v, want %s", e, ok, tr.want)
+		}
+		if e, ok := s2.Lookup(ns, fp, tr.keys, tr.tokens); !ok || e.Name() != tr.want {
+			t.Errorf("after restart: %+v %v, want %s", e, ok, tr.want)
+		}
+	}
+	// Touch parity: touching the root alias finds the same entry on both.
+	root, ok := s2.Lookup(ns, fp, []string{key(1)}, 3300)
+	if !ok {
+		t.Fatal("the root alias is not found after restart")
+	}
+	s2.Touch(root)
+	if e := s2.prefixes[ns+"/"+fp+"/"+key(1)]; e == nil || e.Name() != root.Name() {
+		t.Error("Touch did not resolve to the root alias")
+	}
+	// AnyFingerprint parity.
+	if s.AnyFingerprint(ns) != fp || s2.AnyFingerprint(ns) != fp {
+		t.Error("AnyFingerprint differs after restart")
+	}
+	// Forget parity: forgetting the root drops the file and its aliases.
+	s2.Forget(root, "test")
+	if exists(dir, name(1, 3300)) {
+		t.Error("Forget left the root file on disk")
+	}
+	assertDiskMatchesStats(t, dir, s2)
+	// Adopt parity: a legacy file is adopted into the namespace.
+	write(t, dir, FileName("", fp, key(5), 15000), 100, now)
+	s3 := reload(t, dir, 1<<30)
+	if n := s3.Adopt(ns, fp); n != 1 {
+		t.Fatalf("Adopt moved %d files, want 1", n)
+	}
+	assertDiskMatchesStats(t, dir, s3)
+	// Prune: a restart under a tiny cap prunes the folder and the disk matches.
+	s4 := reload(t, dir, 250)
+	assertDiskMatchesStats(t, dir, s4)
+	if _, bytes := s4.Stats(); bytes > 250 {
+		t.Errorf("%d bytes after startup under the 250-byte cap", bytes)
+	}
+}
+
+// At runtime a turn-boundary alias and the last-key file can share a key. At
+// startup Load keeps one file per key (the longer), so the boundary file goes as
+// a duplicate and the surviving alias points at the entry of the longer file.
+func TestStartupKeepsBoundaryAliasAfterDuplicateRemoval(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	write(t, dir, name(1, 10000), 100, now)
+	write(t, dir, name(1, 20000), 150, now.Add(time.Minute))
+	write(t, dir, name(3, 25000), 200, now.Add(2*time.Minute))
+	line1, err := json.Marshal(chainLine{Namespace: ns, Fingerprint: fp, Key: key(1), Toks: 10000, Name: name(1, 10000), Keys: []string{key(1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line2, err := json.Marshal(chainLine{Namespace: ns, Fingerprint: fp, Key: key(3), Toks: 25000, Name: name(3, 25000), Keys: []string{key(1), key(2), key(3)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.chainPath(), []byte(string(line1)+"\n"+string(line2)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if exists(dir, name(1, 10000)) {
+		t.Error("the shorter duplicate survived startup")
+	}
+	id1 := ns + "/" + fp + "/" + key(1)
+	if s.entries[id1] != nil {
+		t.Error("the surviving key(1) file is a last-key entry after startup")
+	}
+	if s.prefixes[id1] == nil {
+		t.Error("key(1) has no boundary alias after startup")
+	}
+	assertDiskMatchesStats(t, dir, s)
+	// The prompt bound applies to the surviving alias.
+	if _, ok := s.Lookup(ns, fp, []string{key(1), key(4)}, 12000); ok {
+		t.Error("a 12,000-token prompt restored the 20,000-token alias")
+	}
+	if e, ok := s.Lookup(ns, fp, []string{key(1), key(4)}, 25000); !ok || e.Name() != name(1, 20000) {
+		t.Errorf("a 25,000-token prompt: %+v %v, want the surviving key(1) file", e, ok)
+	}
+}
+
+// A chain line with an empty namespace aliases the legacy index only; Adopt
+// re-keys the alias when the legacy file moves into a namespace.
+func TestLegacyChainLineAliasesOnlyLegacyIndex(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	legacy := FileName("", fp, key(5), 15000)
+	write(t, dir, legacy, 100, now)
+	write(t, dir, FileName("", fp, key(6), 25000), 150, now.Add(time.Minute))
+	line, err := json.Marshal(chainLine{Namespace: "", Fingerprint: fp, Key: key(6), Toks: 25000,
+		Name: FileName("", fp, key(6), 25000), Keys: []string{key(5), key(6)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.chainPath(), []byte(string(line)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if s.prefixes[ns+"/"+fp+"/"+key(5)] != nil {
+		t.Error("the legacy line aliased the namespaced index")
+	}
+	if s.prefixes["/"+fp+"/"+key(5)] == nil {
+		t.Error("the legacy line did not alias the legacy index")
+	}
+	s.Adopt(ns, fp)
+	if e := s.prefixes[ns+"/"+fp+"/"+key(5)]; e == nil || e.Name() != FileName(ns, fp, key(5), 15000) {
+		t.Error("the legacy alias was not re-keyed by Adopt")
+	}
+	assertDiskMatchesStats(t, dir, s)
+}
+
+// The chain-wide coverage gate: an ancestor checkpoint on disk, no deeper than
+// the conversation, within the gap, covers; everything else does not, and an
+// entry whose file is gone never blocks a save.
+func TestCoveredChain(t *testing.T) {
+	s, dir, evicted := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	// A chain whose root file is deeper than its parent: the scan must ignore the
+	// root and cover through the parent (non-monotonic token counts).
+	engineSave(t, s, dir, []string{key(1)}, 116000, 300, now)
+	parent := []string{key(1)}
+	for i := 2; i <= 100; i++ {
+		parent = append(parent, key(i))
+	}
+	engineSave(t, s, dir, parent, 100000, 300, now.Add(time.Minute))
+	child := append(append([]string(nil), parent...), key(101))
+	// An in-gap ancestor covers.
+	if !s.CoveredChain(ns, fp, child, 100800, 4096) {
+		t.Error("the 800-token child is not covered by the 100,000-token parent")
+	}
+	// Beyond the gap: not covered.
+	grown := append(append([]string(nil), child...), key(102))
+	if s.CoveredChain(ns, fp, grown, 105000, 4096) {
+		t.Error("the 5,000-token growth is covered; it must be saved")
+	}
+	// Exactly at the gap: not covered (the rule is < maxGap).
+	if s.CoveredChain(ns, fp, grown, 104096, 4096) {
+		t.Error("growth == maxGap is covered; the save must run")
+	}
+	// A deeper ancestor never covers a shorter conversation.
+	short := []string{key(1), key(201)}
+	if s.CoveredChain(ns, fp, short, 20000, 4096) {
+		t.Error("the 116,000-token root covers a 20,000-token conversation")
+	}
+	// Guards.
+	if s.CoveredChain(ns, fp, nil, 1000, 4096) || s.CoveredChain(ns, fp, child, 0, 4096) || s.CoveredChain(ns, fp, child, 100800, 0) {
+		t.Error("guards: empty keys, zero tokens, zero gap must not cover")
+	}
+	// Namespace and fingerprint isolation.
+	if s.CoveredChain("other", fp, child, 100800, 4096) || s.CoveredChain(ns, "ffffffffffff", child, 100800, 4096) {
+		t.Error("isolation: coverage counted a file of another namespace or fingerprint")
+	}
+	// Non-monotonic chain: the shallower key holds the in-gap candidate.
+	engineSave(t, s, dir, []string{key(200)}, 100400, 300, now.Add(2*time.Minute))
+	engineSave(t, s, dir, []string{key(200), key(201)}, 105000, 300, now.Add(3*time.Minute))
+	if !s.CoveredChain(ns, fp, []string{key(200), key(201), key(202)}, 100800, 4096) {
+		t.Error("the shallower in-gap file must cover")
+	}
+	// A file whose size differs from its indexed size: the entry drops with
+	// reason "changed", the file is unlinked, the descent continues, and the
+	// save must run.
+	write(t, dir, name(200, 100400), 400, now)
+	if s.CoveredChain(ns, fp, []string{key(200), key(201), key(202)}, 100800, 4096) {
+		t.Error("the size-changed file covers")
+	}
+	if s.entries[ns+"/"+fp+"/"+key(200)] != nil || s.prefixes[ns+"/"+fp+"/"+key(200)] != nil {
+		t.Error("the size-changed entry is still indexed")
+	}
+	assertDiskMatchesStats(t, dir, s)
+	// A file that is gone never blocks the save: the entry drops and the
+	// descent continues past it.
+	if err := os.Remove(filepath.Join(dir, name(100, 100000))); err != nil {
+		t.Fatal(err)
+	}
+	if s.CoveredChain(ns, fp, child, 100800, 4096) {
+		t.Error("the deleted parent file covers")
+	}
+	if s.entries[ns+"/"+fp+"/"+key(100)] != nil || s.prefixes[ns+"/"+fp+"/"+key(100)] != nil {
+		t.Error("the phantom parent entry is still indexed")
+	}
+	if evicted["changed"] != 2 {
+		t.Errorf("evictions %v, want the missing file dropped as changed", evicted)
+	}
+	assertDiskMatchesStats(t, dir, s)
+}
+
+// Commit stores an independent copy of the key chain: the cache's live slice is
+// mutated by later turns, and the entry's chain must keep the committed slice.
+func TestCommitCopiesTheChain(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	keys := []string{key(1), key(2), key(3)}
+	write(t, dir, name(3, 20000), 10, time.Now())
+	if _, err := s.Commit(ns, fp, keys, 20000, 20000); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	e := s.entries[ns+"/"+fp+"/"+key(3)]
+	got := append([]string(nil), e.Chain...)
+	s.mu.Unlock()
+	keys[1] = key(9) // mutate the caller's slice, as the next turn does
+	if len(got) != 3 || got[0] != key(1) || got[1] != key(2) || got[2] != key(3) {
+		t.Errorf("chain %v, want the committed [k1 k2 k3] unchanged", got)
+	}
+}
+
+// A prefix file with no line of its own recovers its chain from a surviving
+// descendant line, up to and including the key where it was terminal.
+func TestChainReplayRestoresAndRecoversChains(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	now := time.Now()
+	write(t, dir, name(1, 3300), 10, now)
+	if _, err := s.Commit(ns, fp, []string{key(1)}, 3300, 3300); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, name(2, 10000), 20, now.Add(time.Minute))
+	if _, err := s.Commit(ns, fp, []string{key(1), key(2)}, 10000, 10000); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, name(3, 20000), 30, now.Add(2*time.Minute))
+	if _, err := s.Commit(ns, fp, []string{key(1), key(2), key(3)}, 20000, 20000); err != nil {
+		t.Fatal(err)
+	}
+	// The K2 line goes, as a torn write or an older version leaves it: K2's file
+	// survives on disk, its own chain line does not.
+	raw, err := os.ReadFile(filepath.Join(dir, "chain.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line != "" && !strings.Contains(line, `","Key":"`+key(2)+`"`) {
+			kept = append(kept, line)
+		}
+	}
+	if len(kept) != 2 {
+		t.Fatalf("fixture: %d lines kept, want 2", len(kept))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "chain.jsonl"), []byte(strings.Join(kept, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s2 := New(Options{Dir: dir, MaxBytes: 1 << 30, MaxAge: 7 * 24 * time.Hour, MinFree: 100,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), FreeSpace: func(string) (int64, error) { return 1 << 40, nil }})
+	if err := s2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	s2.mu.Lock()
+	if e := s2.entries[ns+"/"+fp+"/"+key(3)]; e == nil || len(e.Chain) != 3 {
+		t.Errorf("K3's chain %v, want the full replayed [k1 k2 k3]", e.Chain)
+	}
+	if pe := s2.prefixes[ns+"/"+fp+"/"+key(1)]; pe == nil || len(pe.Chain) != 1 || pe.Chain[0] != key(1) {
+		t.Errorf("K1's chain %v, want its own replayed [k1]", pe.Chain)
+	}
+	if pe := s2.prefixes[ns+"/"+fp+"/"+key(2)]; pe == nil || len(pe.Chain) != 2 || pe.Chain[1] != key(2) {
+		t.Errorf("K2's chain %v, want the descendant fallback [k1 k2]", pe.Chain)
+	}
+	if s2.entries[ns+"/"+fp+"/"+key(2)] != nil {
+		t.Error("K2 stayed in entries after the replay")
+	}
+	s2.mu.Unlock()
+	assertDiskMatchesStats(t, dir, s2)
+}
+
+// entryKind roles: a sub-ceiling 1–2 key chain in prefixes is a root, a 2-key
+// chain at or above the ceiling in prefixes is a prefix_alias (the turn-2 fork
+// point the short rule admits by size), the entries-index entry is a last_key,
+// and an unchained file resolves by map membership. marginalTokens measures the
+// gap to the nearest surviving ancestor, clamps to 1 for a degenerate equal-token
+// ancestor, and falls back to the full count when no ancestor survives.
+func TestEntryKindAndMarginalTokens(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	s.opt.RootMaxTokens = 15000
+	now := time.Now()
+	// The root: 1 key, 3,300 tokens.
+	write(t, dir, name(1, 3300), 10, now)
+	if _, err := s.Commit(ns, fp, []string{key(1)}, 3300, 3300); err != nil {
+		t.Fatal(err)
+	}
+	// A sub-ceiling turn-2 boundary: 2 keys, 10,000 tokens.
+	write(t, dir, name(2, 10000), 20, now.Add(time.Minute))
+	if _, err := s.Commit(ns, fp, []string{key(1), key(2)}, 10000, 10000); err != nil {
+		t.Fatal(err)
+	}
+	// The next turn supersedes key(2): its file survives as a prefix alias.
+	write(t, dir, name(3, 12000), 24, now.Add(90*time.Second))
+	if _, err := s.Commit(ns, fp, []string{key(1), key(2), key(3)}, 12000, 12000); err != nil {
+		t.Fatal(err)
+	}
+	// A turn-2 fork point: 2 keys, 20,000 tokens — above the ceiling.
+	write(t, dir, name(4, 20000), 40, now.Add(2*time.Minute))
+	if _, err := s.Commit(ns, fp, []string{key(1), key(4)}, 20000, 20000); err != nil {
+		t.Fatal(err)
+	}
+	// A growth save superseding it moves key(4) into prefixes; the tip moves to K6.
+	write(t, dir, name(6, 20000), 40, now.Add(3*time.Minute))
+	if _, err := s.Commit(ns, fp, []string{key(1), key(4), key(6)}, 20000, 20000); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := func(k string) string { return ns + "/" + fp + "/" + k }
+	if k := s.entryKind(s.prefixes[id(key(1))]); k != "root" {
+		t.Errorf("root in prefixes: %q, want root", k)
+	}
+	if k := s.entryKind(s.prefixes[id(key(2))]); k != "root" {
+		t.Errorf("sub-ceiling 2-key boundary: %q, want root", k)
+	}
+	if k := s.entryKind(s.prefixes[id(key(4))]); k != "prefix_alias" {
+		t.Errorf("turn-2 fork point at 20k: %q, want prefix_alias", k)
+	}
+	if k := s.entryKind(s.entries[id(key(6))]); k != "last_key" {
+		t.Errorf("tip: %q, want last_key", k)
+	}
+	// K6's chain is [K1,K4,K6]: the nearest surviving ancestor K4 holds 20,000
+	// tokens, equal to K6 — the clamp gives 1.
+	if m := s.marginalTokens(s.entries[id(key(6))]); m != 1 {
+		t.Errorf("equal-token ancestor: %d, want 1", m)
+	}
+	if m := s.marginalTokens(s.prefixes[id(key(4))]); m != 20000-3300 {
+		t.Errorf("fork point over the root: %d, want 16700", m)
+	}
+	if m := s.marginalTokens(s.prefixes[id(key(2))]); m != 10000-3300 {
+		t.Errorf("boundary over the root: %d, want 6700", m)
+	}
+}
+
+// An unchained legacy file: role by map membership, marginal value the full
+// token count, never 0.
+func TestUnchainedLegacyFileIsNeverUndervalued(t *testing.T) {
+	s, dir, _ := newStore(t, 1<<30, 1<<40)
+	write(t, dir, FileName("", fp, key(7), 9000), 100, time.Now())
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries["/"+fp+"/"+key(7)]
+	if e == nil || len(e.Chain) != 0 {
+		t.Fatalf("legacy entry %v, want indexed with no chain", e)
+	}
+	if k := s.entryKind(e); k != "last_key" {
+		t.Errorf("legacy role %q, want last_key", k)
+	}
+	if m := s.marginalTokens(e); m != 9000 {
+		t.Errorf("legacy marginal tokens %d, want 9000", m)
+	}
+}
+
+// gib and fsz express GiB amounts as int64 sizes and int write sizes.
+func gib(f float64) int64 { return int64(f * float64(1<<30)) }
+func fsz(f float64) int   { return int(f * float64(1<<30)) }
+
+// captureHandler is a slog handler that keeps every record for inspection.
+type captureHandler struct{ recs []slog.Record }
+
+func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.recs = append(h.recs, r)
+	return nil
+}
+func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
+
+// The sanity table of design.md: density, role weight and age decay combine as
+// specified. Scores are within 1% of the formula, and the ordering relations
+// hold: a 16h sole tip beats a fresh 4k fork ~19x, a fresh fat 27B tip ~10x,
+// a stale reviewer yields to a recent tip, and the root's cheap density
+// survives a full day of decay.
+func TestEvictionScoreSanityTable(t *testing.T) {
+	s, _, _ := newStore(t, 1<<30, 1<<40)
+	s.opt.RootMaxTokens = 15000
+	s.opt.EvictHalfLife = 8 * time.Hour
+	now := time.Now()
+	id := func(k string) string { return ns + "/" + fp + "/" + k }
+	add := func(k string, chain []string, tokens int, sizeGiB float64, age time.Duration, inPrefixes bool) *Entry {
+		e := &Entry{Namespace: ns, Fingerprint: fp, Key: k, Tokens: tokens,
+			Size: gib(sizeGiB), Used: now.Add(-age), Chain: chain}
+		if inPrefixes {
+			s.prefixes[id(k)] = e
+		} else {
+			s.entries[id(k)] = e
+		}
+		return e
+	}
+	add(key(1), []string{key(1)}, 100000, 1.5, 6*time.Hour, true)
+	fork := add(key(2), []string{key(1), key(2)}, 104096, 1.6, 5*time.Minute, true)
+	tip := add(key(3), []string{key(9)}, 100000, 1.54, 16*time.Hour, false)
+	reviewer := add(key(4), []string{key(10)}, 100000, 12, 10*time.Minute, false)
+	stale := add(key(5), []string{key(11)}, 100000, 12, 24*time.Hour, false)
+	root := add(key(6), []string{key(12), key(13)}, 3300, 0.05, 24*time.Hour, true)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sc1, k1, dt1 := s.evictionScore(fork, now)
+	sc2, k2, dt2 := s.evictionScore(tip, now)
+	sc3, _, _ := s.evictionScore(reviewer, now)
+	sc4, _, _ := s.evictionScore(stale, now)
+	sc5, k5, _ := s.evictionScore(root, now)
+	if k1 != "prefix_alias" || dt1 != 4096 {
+		t.Errorf("fork: kind %q, ΔT %d, want prefix_alias 4096", k1, dt1)
+	}
+	if k2 != "last_key" || dt2 != 100000 {
+		t.Errorf("tip: kind %q, ΔT %d, want last_key 100000", k2, dt2)
+	}
+	if k5 != "root" {
+		t.Errorf("root role %q, want root", k5)
+	}
+	check := func(name string, got, want float64) {
+		if math.Abs(got-want)/want > 0.01 {
+			t.Errorf("%s score %.0f, want ~%.0f", name, got, want)
+		}
+	}
+	check("fork", sc1, 2541)
+	check("old tip", sc2, 48701)
+	check("fresh reviewer", sc3, 24640)
+	check("stale reviewer", sc4, 3125)
+	check("root", sc5, 82500)
+	if r := sc2 / sc1; r < 18 || r > 20 {
+		t.Errorf("old tip over fresh fork: ratio %.1f, want ~19", r)
+	}
+	if r := sc3 / sc1; r < 9 || r > 11 {
+		t.Errorf("fresh reviewer over fresh fork: ratio %.1f, want ~10", r)
+	}
+	if sc4 >= sc2 {
+		t.Errorf("stale reviewer %.0f must be below a recent tip %.0f", sc4, sc2)
+	}
+	if sc5 < sc2 {
+		t.Errorf("root %.0f must survive above a decayed tip %.0f", sc5, sc2)
+	}
+}
+
+// pickVictim: scores equal within 1e-9 break by older last-use, then the
+// lexicographically smaller file name.
+func TestPickVictimTieBreaks(t *testing.T) {
+	s, _, _ := newStore(t, 1<<30, 1<<40)
+	s.opt.EvictHalfLife = 0 // flat scores: the ties are exact
+	now := time.Now()
+	used := now.Add(-time.Hour)
+	a := &Entry{Namespace: ns, Fingerprint: fp, Key: key(1), Tokens: 10000, Size: 1 << 30, Used: used, Chain: []string{key(2), key(1)}}
+	b := &Entry{Namespace: ns, Fingerprint: fp, Key: key(3), Tokens: 10000, Size: 1 << 30, Used: used, Chain: []string{key(2), key(3)}}
+	s.prefixes[ns+"/"+fp+"/"+key(1)] = a
+	s.prefixes[ns+"/"+fp+"/"+key(3)] = b
+	s.mu.Lock()
+	v, kind, dt, sc := s.pickVictim(now)
+	if kind != "prefix_alias" || dt != 10000 {
+		t.Errorf("tie victim role %q, ΔT %d, want prefix_alias 10000", kind, dt)
+	}
+	if v != a {
+		t.Errorf("equal score and Used: picked %s, want the lexicographically smaller name %s", v.Name(), a.Name())
+	}
+	b.Used = used.Add(-time.Minute) // older use decides first
+	v2, _, _, _ := s.pickVictim(now)
+	if v2 != b {
+		t.Errorf("older Used: picked %s, want %s", v2.Name(), b.Name())
+	}
+	if sc <= 0 {
+		t.Errorf("score %f, want positive", sc)
+	}
+	s.mu.Unlock()
+}
+
+// Geometric thinning: evicting a middle fork doubles the ΔT of the file that
+// inherits its tokens, so the chain thins every other key and cannot be wiped.
+// K0..K5, a 4k save step, cap 1.05 GiB: victims K1, K3, K2, K5; the root K0
+// and the last-even fork K4 survive.
+func TestMarginalEvictionGeometricThinning(t *testing.T) {
+	s, dir, evicted := newStore(t, gib(6.05), 1<<40)
+	s.opt.RootMaxTokens = 5000
+	s.opt.EvictHalfLife = 0
+	now := time.Now()
+	s.opt.Now = func() time.Time { return now }
+	order := []string{}
+	s.opt.OnEvict = func(ev EvictEvent) {
+		evicted[ev.Reason]++
+		order = append(order, fmt.Sprintf("%d", ev.TotalTokens))
+	}
+	engineSave(t, s, dir, []string{key(1)}, 3300, fsz(0.005), now.Add(-60*time.Minute))
+	for i, tok := range []int{7300, 11300, 15300, 19300, 23300} {
+		engineSave(t, s, dir, keys16(i+2), tok, fsz(0.1), now.Add(-time.Duration(55-i*5)*time.Minute))
+	}
+	s.opt.MaxBytes = gib(0.105) // all six files are indexed: the cap pass runs the thinning
+	s.Prune()
+	if got := fmt.Sprint(order); got != "[7300 15300 11300 23300]" {
+		t.Errorf("eviction order %s, want [7300 15300 11300 23300]: K1 first, K3 before K2", got)
+	}
+	s.mu.Lock()
+	if s.entries[ns+"/"+fp+"/"+key(1)] != nil || s.prefixes[ns+"/"+fp+"/"+key(1)] == nil {
+		t.Error("the root K0 must survive")
+	}
+	if s.prefixes[ns+"/"+fp+"/"+key(5)] == nil {
+		t.Error("the fork K4 must survive: thinning keeps every other key")
+	}
+	for _, k := range []string{key(2), key(4), key(6)} {
+		if s.entries[ns+"/"+fp+"/"+k] != nil || s.prefixes[ns+"/"+fp+"/"+k] != nil {
+			t.Errorf("%s must be evicted", k)
+		}
+	}
+	s.mu.Unlock()
+	assertDiskMatchesStats(t, dir, s)
+}
+
+func keys16(n int) []string {
+	out := []string{key(1)}
+	for i := 2; i <= n; i++ {
+		out = append(out, key(i))
+	}
+	return out
+}
+
+// An old conversation tip (100k unique tokens, 1.54 GiB, 16 h old) beats fresh
+// fork points (4k tokens each): the size pass evicts the fresh forks and keeps
+// the tip.
+func TestMarginalEvictionProtectsOldLastKeyOverNewPrefixes(t *testing.T) {
+	s, dir, _ := newStore(t, gib(6.39), 1<<40)
+	s.opt.RootMaxTokens = 15000
+	s.opt.EvictHalfLife = 8 * time.Hour
+	now := time.Now()
+	s.opt.Now = func() time.Time { return now }
+	engineSave(t, s, dir, []string{key(1)}, 3300, fsz(0.05), now.Add(-24*time.Hour))
+	engineSave(t, s, dir, []string{key(1), key(2)}, 100000, fsz(1.54), now.Add(-16*time.Hour))
+	for i, k := range []string{key(3), key(4), key(5)} {
+		engineSave(t, s, dir, []string{key(2), k}, 104096, fsz(1.6), now.Add(-time.Duration(5+i)*time.Minute))
+	}
+	s.opt.MaxBytes = gib(3.19) // the tip, the root and one fork fit
+	s.Prune()
+	s.mu.Lock()
+	alive := func(id string) *Entry {
+		if e := s.entries[id]; e != nil {
+			return e
+		}
+		return s.prefixes[id]
+	}
+	if alive(ns+"/"+fp+"/"+key(2)) == nil {
+		t.Error("the old last-key tip must survive")
+	}
+	if alive(ns+"/"+fp+"/"+key(1)) == nil {
+		t.Error("the root must survive")
+	}
+	n := 0
+	for _, k := range []string{key(3), key(4), key(5)} {
+		if alive(ns+"/"+fp+"/"+k) == nil {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Errorf("fresh forks evicted %d, want 2", n)
+	}
+	s.mu.Unlock()
+	assertDiskMatchesStats(t, dir, s)
+}
+
+// The 27B reviewer lifecycle: a fresh fat sole tip (100k tokens, 12 GiB, 10 min)
+// is protected over fresh small fork points, and after its 8 h half-life a stale
+// fat tip yields to a recent tip.
+func TestMarginalEviction27BReviewerLifecycle(t *testing.T) {
+	s, dir, _ := newStore(t, gib(1.36), 1<<40)
+	s.opt.RootMaxTokens = 15000
+	s.opt.EvictHalfLife = 8 * time.Hour
+	now := time.Now()
+	s.opt.Now = func() time.Time { return now }
+	engineSave(t, s, dir, []string{key(1)}, 3300, fsz(0.005), now.Add(-24*time.Hour))
+	engineSave(t, s, dir, []string{key(1), key(2)}, 104096, fsz(0.16), now.Add(-5*time.Minute))
+	engineSave(t, s, dir, []string{key(1), key(3)}, 104096, fsz(0.16), now.Add(-4*time.Minute))
+	engineSave(t, s, dir, []string{key(9)}, 100000, fsz(1.2), now.Add(-10*time.Minute))
+	s.Prune()
+	s.mu.Lock()
+	if s.entries[ns+"/"+fp+"/"+key(9)] == nil {
+		t.Error("the fresh fat tip must be protected over the fresh forks")
+	}
+	if s.prefixes[ns+"/"+fp+"/"+key(2)] != nil || s.prefixes[ns+"/"+fp+"/"+key(3)] != nil {
+		t.Error("the fresh forks must be the victims")
+	}
+	s.mu.Unlock()
+	assertDiskMatchesStats(t, dir, s)
+}
+
+// The chain root (3,300 tokens, 0.05 GiB, a day old) survives a size pass
+// against a decayed 16 h tip, and a turn-2 fork point admitted at MinTokens is
+// a prefix_alias, not a root: the negative fixture evicts it as an ordinary
+// fork.
+func TestMarginalEvictionProtectsChainRoot(t *testing.T) {
+	s, dir, evicted := newStore(t, gib(3), 1<<40)
+	s.opt.RootMaxTokens = 15000
+	s.opt.EvictHalfLife = 8 * time.Hour
+	now := time.Now()
+	s.opt.Now = func() time.Time { return now }
+	engineSave(t, s, dir, []string{key(1)}, 3300, fsz(0.05), now.Add(-24*time.Hour))
+	engineSave(t, s, dir, []string{key(1), key(2)}, 20000, fsz(1), now.Add(-30*time.Minute))
+	engineSave(t, s, dir, []string{key(1), key(2), key(3)}, 24000, fsz(1), now.Add(-10*time.Minute))
+	s.opt.MaxBytes = gib(0.55) // only the root fits
+	s.Prune()
+	s.mu.Lock()
+	if s.prefixes[ns+"/"+fp+"/"+key(1)] == nil {
+		t.Error("the root must survive")
+	}
+	if s.entries[ns+"/"+fp+"/"+key(3)] != nil {
+		t.Error("the tip (4k tokens, w=3) is the cheapest 1 GiB file: it goes first")
+	}
+	if s.prefixes[ns+"/"+fp+"/"+key(2)] != nil {
+		t.Error("the turn-2 fork point at MinTokens is a prefix_alias, evicted next")
+	}
+	s.mu.Unlock()
+	if evicted["size"] != 2 {
+		t.Errorf("size evictions %d, want 2", evicted["size"])
+	}
+	assertDiskMatchesStats(t, dir, s)
+}
+
+// The split TTL: intermediate fork aliases expire at PrefixMaxAge (48 h), the
+// root and the conversation tips keep the full MaxAge (7 d).
+func TestSplitTTL(t *testing.T) {
+	s, dir, evicted := newStore(t, 1<<30, 1<<40)
+	s.opt.RootMaxTokens = 15000
+	s.opt.PrefixMaxAge = 48 * time.Hour
+	now := time.Now()
+	s.opt.Now = func() time.Time { return now }
+	engineSave(t, s, dir, []string{key(1)}, 3300, 100, now.Add(-2*24*time.Hour))
+	engineSave(t, s, dir, []string{key(1), key(2)}, 20000, 100, now.Add(-49*time.Hour))
+	engineSave(t, s, dir, []string{key(1), key(2), key(3)}, 24000, 100, now.Add(-49*time.Hour-10*time.Minute))
+	engineSave(t, s, dir, []string{key(9)}, 100000, 100, now.Add(-3*24*time.Hour))
+	engineSave(t, s, dir, []string{key(10)}, 100000, 100, now.Add(-8*24*time.Hour))
+	s.Prune()
+	s.mu.Lock()
+	if s.prefixes[ns+"/"+fp+"/"+key(2)] != nil {
+		t.Error("the 2-day-old prefix alias must expire at PrefixMaxAge")
+	}
+	if s.prefixes[ns+"/"+fp+"/"+key(1)] == nil {
+		t.Error("the root keeps MaxAge, not the short prefix TTL")
+	}
+	if s.entries[ns+"/"+fp+"/"+key(3)] == nil {
+		t.Error("the fresh tip must survive")
+	}
+	if s.entries[ns+"/"+fp+"/"+key(9)] == nil {
+		t.Error("a 3-day tip keeps the 7-day MaxAge")
+	}
+	if s.entries[ns+"/"+fp+"/"+key(10)] != nil {
+		t.Error("an 8-day-old tip expires at MaxAge")
+	}
+	s.mu.Unlock()
+	if evicted["age"] != 2 {
+		t.Errorf("age evictions %d, want 2", evicted["age"])
+	}
+	// PrefixMaxAge 0: prefixes fall back to MaxAge, a 2-day alias survives.
+	s.opt.PrefixMaxAge = 0
+	engineSave(t, s, dir, []string{key(1), key(6)}, 20000, 100, now.Add(-2*24*time.Hour))
+	engineSave(t, s, dir, []string{key(6), key(7)}, 22000, 100, now.Add(-90*time.Minute))
+	s.Prune()
+	s.mu.Lock()
+	if s.prefixes[ns+"/"+fp+"/"+key(6)] == nil {
+		t.Error("PrefixMaxAge=0 must fall back to MaxAge for prefixes")
+	}
+	s.mu.Unlock()
+	if evicted["age"] != 2 {
+		t.Errorf("age evictions after the fallback %d, want 2", evicted["age"])
+	}
+	assertDiskMatchesStats(t, dir, s)
+}
+
+// The score state is the chain.jsonl replay: after a restart, the same victim
+// order and the same survivors as before the restart.
+func TestMarginalEvictionSurvivesRestart(t *testing.T) {
+	s, dir, _ := newStore(t, gib(6.05), 1<<40)
+	s.opt.RootMaxTokens = 5000
+	s.opt.EvictHalfLife = 0
+	now := time.Now()
+	s.opt.Now = func() time.Time { return now }
+	for i, tok := range []int{3300, 7300, 11300, 15300, 19300, 23300} {
+		size := fsz(0.1)
+		if i == 0 {
+			size = fsz(0.005)
+		}
+		engineSave(t, s, dir, keys16(i+1), tok, size, now.Add(-time.Duration(60-i*5)*time.Minute))
+	}
+	s.opt.MaxBytes = gib(0.105)
+	s.Prune() // victims K1, K3, K2, K6 (the tip): survivors K0 and K4
+	s2 := New(Options{Dir: dir, MaxBytes: gib(0.105), MaxAge: 7 * 24 * time.Hour, MinFree: 100,
+		RootMaxTokens: 5000, EvictHalfLife: 0,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), FreeSpace: func(string) (int64, error) { return 1 << 40, nil },
+		Now: func() time.Time { return now.Add(4 * time.Hour) }})
+	if err := s2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	s2.mu.Lock()
+	if s2.prefixes[ns+"/"+fp+"/"+key(1)] == nil {
+		t.Fatal("the root's file must survive the restart")
+	}
+	if len(s2.prefixes[ns+"/"+fp+"/"+key(1)].Chain) != 1 {
+		t.Errorf("root chain after restart %v, want [k1]", s2.prefixes[ns+"/"+fp+"/"+key(1)].Chain)
+	}
+	if s2.entries[ns+"/"+fp+"/"+key(5)] == nil {
+		t.Fatal("K4's file must survive the restart")
+	}
+	if len(s2.entries[ns+"/"+fp+"/"+key(5)].Chain) != 5 {
+		t.Errorf("K4's chain after restart %v, want the replayed 5 keys", s2.entries[ns+"/"+fp+"/"+key(5)].Chain)
+	}
+	// EvictHalfLife 0 makes decay flat, so the clock does not shift the scores; name it in a
+	// half-life fixture.
+	v, kind, dt, _ := s2.pickVictim(now)
+	if v == nil || v.Key != key(5) {
+		t.Errorf("after restart the cheapest victim is %v, want K4: the replayed chains give the same scores", v)
+	}
+	if kind != "last_key" || dt != 16000 {
+		t.Errorf("K4 after restart: kind %q, ΔT %d, want last_key 16000", kind, dt)
+	}
+	s2.mu.Unlock()
+	assertDiskMatchesStats(t, dir, s2)
+
+	// The tip-death re-roll: when a chain's deepest file is gone before the restart, its deepest surviving
+	// checkpoint is indexed in entries and scored as a tip — weight 3, full ΔT, served unfiltered by Lookup,
+	// and it keeps --retention-days, so --prefix-retention-hours no longer applies to it.
+	s3, dir2, _ := newStore(t, gib(2.0), 1<<40)
+	s3.opt.RootMaxTokens = 5000
+	s3.opt.EvictHalfLife = 0
+	s3.opt.PrefixMaxAge = 3 * time.Hour
+	s3.opt.Now = func() time.Time { return now }
+	boundary := fsz(0.1)
+	tip := fsz(0.1)
+	engineSave(t, s3, dir2, keys16(3), 1000, boundary, now.Add(-2*time.Hour))
+	engineSave(t, s3, dir2, keys16(5), 1300, tip, now.Add(-time.Hour))
+	s3.mu.Lock()
+	if s3.prefixes[ns+"/"+fp+"/"+key(3)] == nil {
+		s3.mu.Unlock()
+		t.Fatal("the boundary alias must exist before the restart")
+	}
+	s3.mu.Unlock()
+	s3.opt.MaxBytes = gib(0.1) // the tip's score (3 x 300) is the cheapest: the tip dies, the boundary stays
+	s3.Prune()
+	if exists(dir2, name(5, 1300)) {
+		t.Fatalf("the tip survived the size pass; the re-roll case needs the tip gone")
+	}
+	// The restart clock is 4 hours past the saves: the boundary is 6 hours old, past the 3-hour prefix TTL,
+	// so the age pass must spare it as a last_key file under --retention-days.
+	s4 := New(Options{Dir: dir2, MaxBytes: gib(0.1), MaxAge: 7 * 24 * time.Hour, PrefixMaxAge: 3 * time.Hour,
+		MinFree: 100, RootMaxTokens: 5000, EvictHalfLife: 0,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), FreeSpace: func(string) (int64, error) { return 1 << 40, nil },
+		Now: func() time.Time { return now.Add(4 * time.Hour) }})
+	if err := s4.Load(); err != nil {
+		t.Fatal(err)
+	}
+	s4.mu.Lock()
+	e := s4.entries[ns+"/"+fp+"/"+key(3)]
+	if e == nil {
+		s4.mu.Unlock()
+		t.Fatal("the deepest surviving checkpoint must be indexed in entries after the restart")
+	}
+	if len(e.Chain) != 3 {
+		s4.mu.Unlock()
+		t.Errorf("re-rolled chain %v, want the replayed 3 keys", e.Chain)
+	}
+	if kind, dt := s4.entryKind(e), s4.marginalTokens(e); kind != "last_key" || dt != 1000 {
+		s4.mu.Unlock()
+		t.Errorf("re-rolled tip: kind %q, ΔT %d, want last_key 1000", kind, dt)
+	}
+	wantName := e.Name()
+	s4.mu.Unlock()
+	if got, ok := s4.Lookup(ns, fp, []string{key(3)}, 500); !ok || got.Name() != wantName {
+		t.Errorf("Lookup for a 500-token prompt served %v, want the 1,000-token file unfiltered", got.Name())
+	}
+	s4.Prune() // 6 hours old, past the 3-hour prefix TTL: as a last_key file the age pass must not touch it
+	if !exists(dir2, name(3, 1000)) {
+		t.Error("the re-rolled tip died to --prefix-retention-hours; it keeps --retention-days")
+	}
+	assertDiskMatchesStats(t, dir2, s4)
+}
+
+// The evict log line carries the role, tokens, marginal tokens and score for
+// score evictions, and no score for the age pass.
+func TestEvictLogCarriesRoleTokensAndScore(t *testing.T) {
+	h := &captureHandler{}
+	s, dir, _ := newStore(t, gib(3), 1<<40)
+	s.opt.Log = slog.New(h)
+	s.opt.RootMaxTokens = 15000
+	s.opt.EvictHalfLife = 8 * time.Hour
+	s.opt.PrefixMaxAge = 48 * time.Hour
+	now := time.Now()
+	s.opt.Now = func() time.Time { return now }
+	engineSave(t, s, dir, []string{key(1)}, 3300, fsz(0.05), now.Add(-24*time.Hour))
+	engineSave(t, s, dir, []string{key(1), key(2)}, 20000, fsz(1), now.Add(-30*time.Minute))
+	engineSave(t, s, dir, []string{key(1), key(2), key(3)}, 24000, fsz(1), now.Add(-10*time.Minute))
+	engineSave(t, s, dir, []string{key(1), key(4)}, 20000, 100, now.Add(-60*time.Hour))
+	engineSave(t, s, dir, []string{key(4), key(5)}, 22000, 500, now.Add(-50*time.Minute))
+	s.opt.MaxBytes = gib(0.55)
+	s.Prune()
+	var size, age []map[string]any
+	for _, r := range h.recs {
+		if r.Message != "evict" {
+			continue
+		}
+		f := map[string]any{"reason": r.Level}
+		r.Attrs(func(a slog.Attr) bool { f[a.Key] = a.Value.String(); return true })
+		if f["reason"] == "" {
+			continue
+		}
+		if f["reason"] == "size" {
+			size = append(size, f)
+		}
+		if f["reason"] == "age" {
+			age = append(age, f)
+		}
+	}
+	if len(size) != 2 {
+		t.Fatalf("size evict lines %d, want 2", len(size))
+	}
+	for _, f := range size {
+		if f["kind"] == nil || f["tokens"] == nil || f["marginal_tokens"] == nil || f["score"] == nil {
+			t.Errorf("size evict line %v, want kind, tokens, marginal_tokens and score", f)
+		}
+	}
+	if len(age) != 1 {
+		t.Fatalf("age evict lines %d, want 1", len(age))
+	}
+	f := age[0]
+	if f["kind"] != nil || f["marginal_tokens"] != nil {
+		t.Errorf("age evict line %v, want no kind and no marginal_tokens: a TTL death is not a score loss", f)
+	}
+	if f["score"] != nil {
+		t.Errorf("age evict line has a score %v, want none", f["score"])
+	}
+}
+
+// Prune compacts chain.jsonl past 100 drops: the file keeps exactly the lines
+// the startup replay would keep, and Load replays the same prefix index.
+func TestPruneCompactsChains(t *testing.T) {
+	s, dir, _ := newStore(t, 100, 1<<40)
+	s.opt.EvictHalfLife = 0
+	now := time.Now()
+	s.opt.Now = func() time.Time { return now }
+	for i := 0; i < 120; i++ {
+		engineSave(t, s, dir, keys16(i+1), 1000+i, 10, now.Add(-time.Duration(120-i)*time.Minute))
+	}
+	s.Prune()
+	raw, err := os.ReadFile(filepath.Join(dir, "chain.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		lines++
+		if !strings.Contains(line, `"`+key(120)+`"`) {
+			t.Errorf("chain.jsonl kept a dead line: %s", line)
+		}
+	}
+	if lines != 1 {
+		t.Errorf("chain.jsonl has %d lines, want the single surviving tip line", lines)
+	}
+	// Load replays the same prefix index the running store holds.
+	s2 := New(Options{Dir: dir, MaxBytes: 100, MaxAge: 7 * 24 * time.Hour, MinFree: 100,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), FreeSpace: func(string) (int64, error) { return 1 << 40, nil }})
+	if err := s2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	want := map[string]bool{}
+	for k := range s.prefixes {
+		want[k] = true
+	}
+	n := s.entries[ns+"/"+fp+"/"+key(120)] != nil
+	s.mu.Unlock()
+	if !n {
+		t.Fatal("the tip must survive in the running store")
+	}
+	if len(want) != 9 {
+		t.Errorf("running store prefixes %d, want 9 survivors", len(want))
+	}
+	for k := range want {
+		if s2.prefixes[k] == nil {
+			t.Errorf("Load replay lost the prefix alias %s", k)
+		}
+	}
+	for k := range s2.prefixes {
+		if !want[k] {
+			t.Errorf("Load replay invented the prefix alias %s", k)
+		}
+	}
+	if len(s2.prefixes) != len(want) {
+		t.Errorf("prefix index after Load %d, want %d", len(s2.prefixes), len(want))
+	}
+	// The deepest surviving checkpoint is a tip, not an alias, after the replay, and its ΔT
+	// is the tokens over its nearest surviving chain ancestor — the key(119) alias, 1118 tokens.
+	s2.mu.Lock()
+	tip := s2.entries[ns+"/"+fp+"/"+key(120)]
+	kind, dt := "", 0
+	if tip != nil {
+		kind, dt = s2.entryKind(tip), s2.marginalTokens(tip)
+	}
+	s2.mu.Unlock()
+	if tip == nil {
+		t.Fatal("the deepest surviving file must be indexed in entries")
+	}
+	if kind != "last_key" || dt != 1 {
+		t.Errorf("compacted tip: kind %q, ΔT %d, want last_key 1 (the key(119) alias is its chain ancestor)", kind, dt)
+	}
+	assertDiskMatchesStats(t, dir, s2)
 }
