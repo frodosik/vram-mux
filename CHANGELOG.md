@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- **The resident streak cap no longer wedges a one-route workload.** After `--max-resident-streak`
+  admissions the picker preferred another route and, finding none queued, returned no waiter at all;
+  every later request for the resident route parked in `cond.Wait` until an arbiter restart. If no
+  other route is waiting, the resident route is picked again past the cap; another route still gets
+  priority whenever it is queued. Regression:
+  `TestStreakCapDoesNotStallTheResidentWhenNoOtherRouteWaits`.
+
 ## 0.3.0 (2026-12-20)
 
 ### Added

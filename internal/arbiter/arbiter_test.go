@@ -321,6 +321,37 @@ func TestNoOscillation(t *testing.T) {
 	}
 }
 
+// A streak cap with no other route waiting must not wedge the only route in
+// use: after exactly MaxResidentStreak admissions the resident's queued turns
+// were never picked again because every picker skipped the resident and found
+// no other route to choose.
+func TestStreakCapDoesNotStallTheResidentWhenNoOtherRouteWaits(t *testing.T) {
+	c := &card{free: 20 << 30}
+	ar, a, _ := newTest(t, c, 32)
+	ar.resident = a.id
+	ar.streak = 32 // at the cap
+
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		r := do(ctx, ar, "flash")
+		select {
+		case m := <-r.admitted:
+			if m != "flash" {
+				cancel()
+				t.Fatalf("round %d: admitted %s, want flash", i, m)
+			}
+			r.release()
+			cancel()
+		case err := <-r.err:
+			cancel()
+			t.Fatalf("round %d: admission failed: %v", i, err)
+		case <-time.After(500 * time.Millisecond):
+			cancel()
+			t.Fatalf("round %d: the resident request was not admitted at the streak cap with no other route waiting", i)
+		}
+	}
+}
+
 // A route cannot starve the card: the streak cap admits the waiter while the
 // resident still has turns queued.
 func TestStreakCapBreaksStarvation(t *testing.T) {
