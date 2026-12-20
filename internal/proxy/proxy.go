@@ -375,7 +375,18 @@ func (p *Proxy) denied(w http.ResponseWriter, r *http.Request, model string, err
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = io.WriteString(w, `{"error":{"type":"server_error","code":503,"message":"the GPU is busy: `+err.Error()+`"}}`)
+	msg := "the GPU is busy: " + err.Error()
+	// A swap that unloaded the old model and then failed to load the new one left
+	// the card free. Calling that "GPU busy" sent the operator to check VRAM while
+	// the actual cause was the engine not answering its /models/load.
+	var lf *arbiter.LoadFailed
+	if errors.As(err, &lf) {
+		msg = "the model could not be loaded: " + lf.Error()
+	}
+	b, _ := json.Marshal(map[string]any{"error": map[string]any{
+		"type": "server_error", "code": 503, "message": msg,
+	}})
+	_, _ = w.Write(b)
 }
 
 // prefixRead is how much of a control POST is read for its model name. llama.cpp's

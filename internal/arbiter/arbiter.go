@@ -77,9 +77,13 @@ type Options struct {
 	MaxResidentStreak int
 	DrainWait         time.Duration // how long an unload waits for a running turn (Strata's ?wait=)
 	LoadTimeout       time.Duration // the whole swap: drain, VRAM gate, load
-	VRAMMargin        int64         // bytes that must stay free on the card after a load
-	VRAMFree          func() (int64, error)
-	PollInterval      time.Duration
+	// LoadRetry is how long a load that failed because the engine process was
+	// not answering (connection refused, a dropped or timed-out connection) is
+	// retried before the failure is reported. <= 0: min(LoadTimeout, 30s).
+	LoadRetry    time.Duration
+	VRAMMargin   int64 // bytes that must stay free on the card after a load
+	VRAMFree     func() (int64, error)
+	PollInterval time.Duration
 	// InitialResident is the route that owns the card at startup. A Strata server
 	// with --lazy has not loaded its model yet, so the arbiter treats it as resident
 	// and loads it on that route's first admission (ensureLoaded), not as idle.
@@ -101,23 +105,22 @@ type Arbiter struct {
 
 	mu        sync.Mutex
 	cond      *sync.Cond
-	resident  string           // route id, "": the card is idle
-	streak    int              // admissions of the resident since the last swap
-	queued    []*waiter        // waiting requests, in arrival order
-	next      int              // the next waiter token
-	busy      bool             // a swap-path request is in flight: one at a time
-	inFlight  map[string]int   // per route: admitted requests running right now
+	resident  string         // route id, "": the card is idle
+	streak    int            // admissions of the resident since the last swap
+	queued    []*waiter      // waiting requests, in arrival order
+	next      int            // the next waiter token
+	busy      bool           // a swap-path request is in flight: one at a time
+	inFlight  map[string]int // per route: admitted requests running right now
 	vramFails int
 }
 
 // waiter is one queued request. The scheduler marks exactly one of them chosen
 // when the slot is free; the chosen one runs its own swap, then forwards.
 type waiter struct {
-	route      string // route id this request asks for
-	token      int
-	chosen     bool
-	concurrent bool // admitted while the route already holds requests: no swap, no busy
-	err        error
+	route  string // route id this request asks for
+	token  int
+	chosen bool
+	err    error
 }
 
 // Routes is the route list, in the order given: the first is the initial
@@ -147,6 +150,12 @@ func New(opt Options) *Arbiter {
 	}
 	if opt.LoadTimeout <= 0 {
 		opt.LoadTimeout = 10 * time.Minute
+	}
+	if opt.LoadRetry <= 0 {
+		opt.LoadRetry = 30 * time.Second
+		if opt.LoadTimeout < opt.LoadRetry {
+			opt.LoadRetry = opt.LoadTimeout
+		}
 	}
 	if opt.DrainWait <= 0 {
 		opt.DrainWait = 300 * time.Second
@@ -285,6 +294,12 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 	}()
 	for {
 		if ctx.Err() != nil {
+			// A pick may have marked this waiter chosen and the card busy before
+			// the client disappeared. Leaving busy set wedges every other waiter.
+			if w.chosen {
+				w.chosen = false
+				a.busy = false
+			}
 			a.unqueue(w)
 			a.observe()
 			a.cond.Broadcast()
@@ -298,7 +313,7 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 		// unload under the concurrent sessions.
 		if !a.busy && a.slots[w.route] > 1 && w.route == a.resident &&
 			a.inFlight[w.route] < a.slots[w.route] &&
-			!(a.opt.MaxResidentStreak > 0 && a.streak >= a.opt.MaxResidentStreak) {
+			(a.opt.MaxResidentStreak <= 0 || a.streak < a.opt.MaxResidentStreak) {
 			a.unqueue(w)
 			a.inFlight[w.route]++
 			a.streak++
@@ -422,7 +437,7 @@ func (a *Arbiter) ensureLoaded(ctx context.Context, r Route) error {
 		a.log().Warn("not enough VRAM free to reload", "route", r.ID, "need", r.Need, "margin", a.opt.VRAMMargin, "err", err)
 		return err
 	}
-	if err := r.Engine.Load(window); err != nil {
+	if err := a.loadWithRetry(window, r); err != nil {
 		a.blocked("reload")
 		// Fail open: an engine that cannot load answers its own reason, and that is
 		// the client's best answer. The admission is not refused on a failed load,
@@ -458,16 +473,23 @@ func (a *Arbiter) swap(ctx context.Context, to Route) error {
 			a.log().Warn("yield refused", "route", cur.ID, "err", err)
 			return err
 		}
+		// The unload succeeded, so the card is free now. Saying otherwise is the
+		// stale-resident bug: after a failed load the next request tried to unload
+		// an engine that held nothing, and the client was told "GPU busy" while the
+		// card was empty. Idle is the truthful state.
+		a.resident = ""
+		a.streak = 0
+		a.observe()
 	}
 	if err := a.waitForVRAM(ctx, to); err != nil {
 		a.blocked("vram")
 		a.log().Warn("not enough VRAM free to load", "route", to.ID, "need", to.Need, "margin", a.opt.VRAMMargin, "err", err)
 		return err
 	}
-	if err := to.Engine.Load(ctx); err != nil {
+	if err := a.loadWithRetry(ctx, to); err != nil {
 		a.blocked("load")
 		a.log().Warn("load refused", "route", to.ID, "err", err)
-		return err
+		return &LoadFailed{Route: to.ID, Model: to.Model, Err: err}
 	}
 	a.resident = to.ID
 	a.streak = 0
@@ -477,6 +499,59 @@ func (a *Arbiter) swap(ctx context.Context, to Route) error {
 		a.opt.Observers.Swap(from, to.ID, d.Seconds())
 	}
 	return nil
+}
+
+// loadWithRetry loads a route's model, retrying a transient engine-unreachable
+// failure (connection refused, a dropped connection) until LoadRetry expires.
+// It exists because a router or child server that is still starting answers
+// /models/load with a dial error, and surfacing that as "GPU busy" made the
+// harness give up while the engine came up moments later. A refusal the engine
+// itself answered (bad args, no VRAM, a failed instance) is returned at once.
+func (a *Arbiter) loadWithRetry(ctx context.Context, r Route) error {
+	deadline := time.Now().Add(a.opt.LoadRetry)
+	delay := 100 * time.Millisecond
+	if quarter := a.opt.LoadRetry / 4; quarter < delay {
+		delay = quarter
+	}
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := r.Engine.Load(ctx)
+		if err == nil {
+			return nil
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if !engine.IsTransient(err) || !time.Now().Before(deadline) {
+			return err
+		}
+		wait := delay
+		if left := time.Until(deadline); wait > left {
+			wait = left
+		}
+		a.log().Warn("load failed; retrying", "route", r.ID, "err", err, "in", wait.String())
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if !time.Now().Before(deadline) {
+			return err
+		}
+		if delay < time.Second {
+			delay *= 2
+		}
+	}
 }
 
 // waitForVRAM gates on the card: bytes free must cover the route's need plus the
@@ -544,6 +619,24 @@ func (a *Arbiter) observe() {
 }
 
 func (a *Arbiter) log() *slog.Logger { return a.opt.Log }
+
+// LoadFailed is a swap that unloaded the old route and then could not load the
+// new one. The card is free (resident is ""), so this is not "the GPU is busy";
+// the proxy uses the type to say what actually failed.
+type LoadFailed struct {
+	Route string
+	Model string
+	Err   error
+}
+
+func (e *LoadFailed) Error() string {
+	if e.Err == nil {
+		return "engine " + e.Route + " could not load model " + e.Model
+	}
+	return "engine " + e.Route + " could not load model " + e.Model + ": " + e.Err.Error()
+}
+
+func (e *LoadFailed) Unwrap() error { return e.Err }
 
 // NoRoute is a model this arbiter does not serve. The proxy answers it with 404.
 type NoRoute struct{ Model string }

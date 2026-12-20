@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,9 +44,10 @@ type llamaFake struct {
 }
 
 type llamaModel struct {
-	id     string
-	args   []string
-	loaded bool
+	id       string
+	args     []string
+	loaded   bool
+	sleeping bool
 }
 
 func newLlamaFake(dir string, ids ...string) *llamaFake {
@@ -79,6 +81,24 @@ func (f *llamaFake) Loaded(id string) bool {
 	return f.models[id].loaded
 }
 
+// SetSleeping puts a loaded preset into llama.cpp's sleeping state: the child
+// still runs (a request wakes it) but its model and context were released.
+func (f *llamaFake) SetSleeping(id string, sleeping bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.models[id]
+	m.sleeping = sleeping
+	if sleeping {
+		m.loaded = true
+	}
+}
+
+func (f *llamaFake) Sleeping(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.models[id].sleeping
+}
+
 func (f *llamaFake) Entered() <-chan string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -103,6 +123,9 @@ func (f *llamaFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if m.loaded {
 				state = "loaded"
 			}
+			if m.sleeping {
+				state = "sleeping"
+			}
 			args, _ := json.Marshal(m.args)
 			fmt.Fprintf(&b, `{"id":%q,"status":{"value":%q},"args":%s}`, m.id, state, args)
 		}
@@ -119,6 +142,11 @@ func (f *llamaFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.actions = append(f.actions, "load "+body.Model)
+		if m.sleeping {
+			f.mu.Unlock()
+			http.Error(w, `{"error":"model is already running"}`, http.StatusBadRequest)
+			return
+		}
 		m.loaded = true
 		delay := f.LoadDelay
 		f.mu.Unlock()
@@ -203,7 +231,7 @@ func (f *llamaFake) gen(w http.ResponseWriter, r *http.Request) {
 	f.actions = append(f.actions, "gen "+b.Model)
 	f.bodies = append(f.bodies, string(body))
 	if m := f.models[b.Model]; m != nil {
-		m.loaded = true // the router loads the model this request asks for
+		m.loaded, m.sleeping = true, false // a request wakes a sleeping model
 	}
 	f.mu.Unlock()
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -315,6 +343,24 @@ func postModel(t *testing.T, url string, _ string, body string) int {
 	return n
 }
 
+// postModelCtx is postModel with a caller's context, so a request that would
+// hang on an unloaded/sleeping model fails the test instead of hanging the suite.
+func postModelCtx(ctx context.Context, url, body string) (int, int) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/chat/completions", strings.NewReader(body))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, 0
+	}
+	defer func() { _ = resp.Body.Close() }()
+	n := 0
+	for sc := bufio.NewScanner(resp.Body); sc.Scan(); {
+		if strings.HasPrefix(sc.Text(), "data: ") {
+			n++
+		}
+	}
+	return resp.StatusCode, n
+}
+
 // withModel puts the model name in a conversation body.
 func withModel(model, body string) string {
 	return strings.Replace(body, `{"stream":true,`, `{"model":"`+model+`","stream":true,`, 1)
@@ -344,6 +390,58 @@ func TestTwoRoutesShareOneSessionFolder(t *testing.T) {
 	}
 	if strata.Loaded {
 		t.Error("Strata is still resident: the card did not move")
+	}
+}
+
+// A sleeping llama.cpp preset is still resident: the forwarded request is what
+// wakes it. Treating sleeping as unloaded made the arbiter POST /models/load
+// (400 already running), wait for "loaded" and hold the whole queue; issue #1.
+func TestSleepingModelIsWokenByForwardedRequest(t *testing.T) {
+	p, _, llama, _, url, _, _ := twoRouteEnvWith(t, envOpts{strict: true, idle: 10 * time.Millisecond})
+	if n := postModel(t, url, "swift", withModel("swift", conversation("A", 2))); n == 0 {
+		t.Fatal("swift turn failed")
+	}
+	llama.SetSleeping("swift", true)
+	llama.Take()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	status, events := postModelCtx(ctx, url, withModel("swift", conversation("A", 3)))
+	if status != 200 || events == 0 {
+		t.Fatalf("a turn on a sleeping model: status %d, %d events (ctx err %v)", status, events, ctx.Err())
+	}
+	if llama.Sleeping("swift") || !llama.Loaded("swift") {
+		t.Error("the forwarded request did not wake the sleeping model")
+	}
+	acts := llama.Take()
+	for _, a := range acts {
+		if a == "load swift" {
+			t.Errorf("a sleeping model was sent /models/load instead of being woken by the request: %v", acts)
+		}
+	}
+	if count(acts, "gen swift") == 0 {
+		t.Errorf("actions %v, want the forwarded generation", acts)
+	}
+	_ = p
+}
+
+// A sleeping model has no context to save: swapping away from it must not call
+// the engine's slot save (which would wake it just before the unload) and must
+// not commit the pre-sleep conversation as if it were still live.
+func TestSleepingModelIsNotSavedOnSwap(t *testing.T) {
+	_, _, llama, _, url, _, _ := twoRouteEnvWith(t, envOpts{strict: true, idle: 0})
+	if n := postModel(t, url, "swift", withModel("swift", conversation("A", 2))); n == 0 {
+		t.Fatal("swift turn failed")
+	}
+	llama.SetSleeping("swift", true)
+	llama.Take()
+	if n := postModel(t, url, "flash", withModel("flash", conversation("B", 2))); n == 0 {
+		t.Fatal("flash turn failed")
+	}
+	for _, a := range llama.Take() {
+		if strings.HasPrefix(a, "llama save") || a == "llama save" {
+			t.Errorf("a sleeping model was asked to save its lost context: %v", a)
+		}
 	}
 }
 
@@ -856,6 +954,34 @@ func TestResidentInfoSeedsTheInitialResident(t *testing.T) {
 	}
 }
 
+// While a swap has unloaded the old model and not yet loaded the new one, the
+// card is free and no route holds it. resident_info must say that: a stale 1
+// made the wake-guard mitigation load a second model on the same card.
+func TestQueueIdleClearsResidentInfo(t *testing.T) {
+	m := NewMetrics(prometheus.NewRegistry())
+	m.SetRoutes(map[string]string{"strata/flash": "flash", "llama/swift": "swift"})
+	m.Queue(1, "strata/flash")
+	got := gaugeSeries(t, m.registry(), "vram_mux_resident_info")
+	if got["model=flash route=strata/flash"] != 1 {
+		t.Fatalf("resident gauge %v, want flash resident", got)
+	}
+	m.Queue(1, "llama/swift")
+	got = gaugeSeries(t, m.registry(), "vram_mux_resident_info")
+	if got["model=flash route=strata/flash"] != 0 || got["model=swift route=llama/swift"] != 1 {
+		t.Errorf("resident gauges %v, want only swift resident", got)
+	}
+	m.Queue(1, "")
+	got = gaugeSeries(t, m.registry(), "vram_mux_resident_info")
+	for route, v := range got {
+		if v != 0 {
+			t.Errorf("%s = %v, want 0 while the card is idle", route, v)
+		}
+	}
+	if len(got) != 2 {
+		t.Errorf("series %v, want both routes still named", got)
+	}
+}
+
 // A body over --max-body-mib runs on the engine for its whole length, and the cache
 // never sees a key for it, so prepare never runs. The idle save's guard reads the
 // cache's inflight count and turn number (quiet), so an oversized request has to be
@@ -1014,6 +1140,36 @@ func TestBusyCardIsRecordedLikeARefusal(t *testing.T) {
 	}
 	if v := counterValue(t, p.m.registry(), "vram_mux_requests_total", "action", "denied"); v != 1 {
 		t.Errorf(`requests_total{action="denied"} = %v, want 1`, v)
+	}
+}
+
+// A failed load after an unload is not "the GPU is busy": the card is free, the
+// engine did not answer. The 503 keeps the retryable status, with the real cause.
+func TestLoadFailureIsNotReportedAsGpuBusy(t *testing.T) {
+	p := &Proxy{log: slog.New(slog.NewJSONHandler(io.Discard, nil))}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"swift"}`))
+	rec := httptest.NewRecorder()
+	err := &arbiter.LoadFailed{Route: "llama/swift", Model: "swift",
+		Err: errors.New(`Post "http://127.0.0.1:8001/models/load": dial tcp 127.0.0.1:8001: connect: connection refused`)}
+	p.denied(rec, req, "swift", err)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "GPU is busy") {
+		t.Errorf("body %q still claims the GPU is busy", body)
+	}
+	if !strings.Contains(body, "could not be loaded") || !strings.Contains(body, "connection refused") {
+		t.Errorf("body %q, want the load failure named", body)
+	}
+	var v struct {
+		Error struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &v); err != nil || v.Error.Code != 503 || v.Error.Message == "" {
+		t.Errorf("body is not the client error shape: %q (%v)", body, err)
 	}
 }
 

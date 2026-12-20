@@ -136,7 +136,12 @@ at least `--min-tokens` and clamped to 4 KB–256 KB/token, so a small conversat
 **Arbiter.** One card, many routes. A request for a non-resident route is queued; the resident route drains up to
 `--max-resident-streak` requests, then the card yields: the held conversation is saved, the engine is unloaded, the free-VRAM
 gate checks `--vram-margin-mib` plus the new route's `--strata-need-mib` floor, and the new model is loaded within
-`--load-timeout-s`. Loads are owned by the arbiter: it never wakes an engine by sending it a request.
+`--load-timeout-s`. Loads are owned by the arbiter. A llama.cpp preset whose router reports `sleeping` counts as
+resident: its child is still running and the forwarded request wakes it, because `/models/load` answers a sleeping
+child with 400 `model is already running`. A load that fails because the engine process is not answering (connection
+refused, a dropped connection) is retried for `--load-retry-s`; a refusal the engine itself answered fails open to the
+engine. The card goes idle when an unload succeeds and the next load fails: `resident_info` reports no route, so the
+failure is not shown as "GPU busy".
 
 **Fail-open.** A failed save/restore, or a panic in the proxy's own logic, passes the request to the engine untouched. A
 file the engine rejects is deleted; a file it couldn't load for lack of RAM is kept for next time.
@@ -177,6 +182,7 @@ Every flag also has its UPPERCASE env var; the flag wins.
 | `--vram-margin-mib` | `VRAM_MARGIN_MIB` | `1024` | free VRAM that must remain before a route loads |
 | `--drain-wait-s` | `DRAIN_WAIT_S` | `300` | how long a yield waits for a running turn |
 | `--load-timeout-s` | `LOAD_TIMEOUT_S` | `600` | the whole swap: drain, gate, load |
+| `--load-retry-s` | `LOAD_RETRY_S` | `200` | how long a load whose engine is not answering (connection refused, dropped connection) is retried |
 | `--vram-sysfs` | `VRAM_SYSFS` | `/sys/class/drm/card0/device` | amdgpu device node; auto-detects the card with most VRAM when left default |
 | `--gpu-index` | `GPU_INDEX` | `-1` | pin a card for the nvidia-smi backend; `-1` = largest |
 | `--vram-poll-s` | `VRAM_POLL_S` | `2` | how often the gate re-reads the card |

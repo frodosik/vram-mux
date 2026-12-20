@@ -261,9 +261,7 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 		t.action, t.reason = actPass, "status_"+engine.ErrorKind(err)
 		return t
 	}
-	if c.restarted(r, st) {
-		r.live = nil
-	}
+	c.restarted(r, st) // clears the live belief and RAM view of a restarted, unloaded or sleeping engine
 	// The prompt estimate is computed once: it sizes the live count for a router
 	// that reports nothing, bounds Lookup (the engine reuses a restore only when
 	// its live count is a prefix of the prompt), and records the cost of a miss
@@ -296,8 +294,9 @@ func (c *cache) prepare(ctx context.Context, path string, body []byte, r *route)
 	switch {
 	case err == nil:
 		fp = c.learn(r, en)
-	case !st.Loaded:
-		// An unloaded engine has no /metrics to read a fingerprint from. The last one we
+	case !st.Loaded || st.Sleeping:
+		// An unloaded engine (or a sleeping one whose /models read failed) has no
+		// /metrics to read a fingerprint from. The last one we
 		// learned, or the newest file of this route on disk, is what a restore has to
 		// match; a cold start with no files has nothing to restore.
 		c.mu.Lock()
@@ -402,7 +401,13 @@ func (c *cache) SaveLive(ctx context.Context, r arbiter.Route) {
 	if live == nil || fp == "" {
 		return
 	}
-	if st, err := rt.eng.Status(ctx); err == nil && st.Loaded && st.LiveTokens > tokens {
+	st, err := rt.eng.Status(ctx)
+	if err == nil && st.Sleeping {
+		// Sleeping released the weights and context: there is nothing to save,
+		// and a slot call would wake the model just before the unload.
+		return
+	}
+	if err == nil && st.Loaded && st.LiveTokens > tokens {
 		tokens = st.LiveTokens // Strata says how much it holds; the router says nothing
 	}
 	if tokens <= 0 {
@@ -428,7 +433,7 @@ func (c *cache) invalidate() {
 func (c *cache) restarted(r *route, st engine.Status) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	gone := (r.started != 0 && st.Started != r.started) || !st.Loaded
+	gone := (r.started != 0 && st.Started != r.started) || !st.Loaded || st.Sleeping
 	r.started = st.Started
 	if gone {
 		r.live, r.ram = nil, nil

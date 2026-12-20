@@ -89,6 +89,7 @@ type config struct {
 	VRAMMarginMiB     int64   `name:"vram-margin-mib" env:"VRAM_MARGIN_MIB" default:"1024" help:"Bytes that must stay free on the card before a route is loaded."`
 	DrainWaitS        float64 `name:"drain-wait-s" env:"DRAIN_WAIT_S" default:"300" help:"How long a yield waits for a running turn to finish."`
 	LoadTimeoutS      float64 `name:"load-timeout-s" env:"LOAD_TIMEOUT_S" default:"600" help:"The whole swap: drain, free-VRAM gate, load."`
+	LoadRetryS        float64 `name:"load-retry-s" env:"LOAD_RETRY_S" default:"200" help:"How long a load that failed because the engine was not answering (connection refused, dropped connection) is retried."`
 	VRAMSysfs         string  `name:"vram-sysfs" env:"VRAM_SYSFS" default:"/sys/class/drm/card0/device" help:"The amdgpu device node the free-VRAM gate reads."`
 	GPUIndex          int64   `name:"gpu-index" env:"GPU_INDEX" default:"-1" help:"The card nvidia-smi answers for when no amdgpu card is found: -1 picks the card with the most VRAM."`
 	VRAMPollS         float64 `name:"vram-poll-s" env:"VRAM_POLL_S" default:"2" help:"How often the free-VRAM gate re-reads the card while it waits for a load."`
@@ -116,7 +117,7 @@ func (c *config) Validate() error {
 	if c.MaxGiB <= 0 || c.RetentionDays <= 0 || c.MinTokens < 1 || c.SnapshotBytesPerToken <= 0 || c.MaxBodyMiB < 1 ||
 		c.ShutdownS <= 0 || c.MinFreeMiB < 0 || c.IdleSaveS < 0 || c.MaxIdleSaveTokens < 0 || c.RegrowTokens < 0 ||
 		c.SaveMinGapPct < 0 || c.YieldRegrowTokens < 0 || c.PrefixRetentionHours < 0 || c.EvictHalfLifeHours < 0 || c.Log.MaxSizeMiB < 1 ||
-		c.VRAMMarginMiB < 0 || c.VRAMPollS <= 0 || c.DrainWaitS <= 0 || c.LoadTimeoutS <= 0 || c.BodyDivisor < 0 || c.MaxResidentStreak < 0 || c.GPUIndex < -1 {
+		c.VRAMMarginMiB < 0 || c.VRAMPollS <= 0 || c.DrainWaitS <= 0 || c.LoadTimeoutS <= 0 || c.LoadRetryS <= 0 || c.BodyDivisor < 0 || c.MaxResidentStreak < 0 || c.GPUIndex < -1 {
 		return errors.New("sizes, limits and timeouts must be positive (--min-free-mib, --idle-save-s, --regrow-tokens, --max-resident-streak, --vram-margin-mib, --body-divisor and --gpu-index may be -1; --save-min-gap-pct, --yield-regrow-tokens, --prefix-retention-hours and --evict-half-life-hours may be 0)")
 	}
 	if c.StrataModel == "" && len(c.Routes) == 0 {
@@ -322,6 +323,7 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 		MaxResidentStreak: cfg.MaxResidentStreak,
 		DrainWait:         time.Duration(cfg.DrainWaitS * float64(time.Second)),
 		LoadTimeout:       time.Duration(cfg.LoadTimeoutS * float64(time.Second)),
+		LoadRetry:         time.Duration(cfg.LoadRetryS * float64(time.Second)),
 		VRAMMargin:        cfg.VRAMMarginMiB << 20,
 		VRAMFree:          engine.FreeVRAM,
 		PollInterval:      time.Duration(cfg.VRAMPollS * float64(time.Second)),

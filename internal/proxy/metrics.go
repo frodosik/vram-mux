@@ -204,6 +204,20 @@ func (m *Metrics) Reloaded(route string) {
 // Queue is the arbiter's Observers.Queue.
 func (m *Metrics) Queue(n int, resident string) {
 	m.queue.Set(float64(n))
+	// Write the whole resident set, not only the one named: a stale 1 left on
+	// another route made readers believe two models (or a model and an idle card)
+	// were resident at once; the wake-guard mitigation then loaded a second model
+	// on the same card.
+	m.mu.Lock()
+	routes := make([]string, 0, len(m.models))
+	for route := range m.models {
+		routes = append(routes, route)
+	}
+	m.mu.Unlock()
+	for _, route := range routes {
+		m.resident.WithLabelValues(route).Set(0)
+		m.setResidentInfo(route, false)
+	}
 	if resident != "" {
 		m.resident.WithLabelValues(resident).Set(1)
 		m.setResidentInfo(resident, true)

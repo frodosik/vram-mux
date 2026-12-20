@@ -108,6 +108,31 @@
   behind the request and holding the save lock for its length.
 ### Fixed
 
+- **A sleeping llama.cpp model no longer wedges admission (issue #1).** The router reports a preset whose
+  `--sleep-idle-seconds` released the weights and context as `sleeping`; the arbiter treated that as unloaded, posted
+  `/models/load` (400 `model is already running`) and then polled for `loaded` for the whole load timeout while the
+  request that would wake the model waited behind the admission. `sleeping` now counts as resident (the forwarded
+  request wakes the child), `Load` accepts it as a successful resident state, the cache drops the lost live
+  conversation, and a slot call answered 503 `not loaded` is recognised as unloaded so the wake-and-restore path can
+  run. Regression: `TestLlamaSleepingIsResidentAndLoadReturns`, `TestSleepingModelIsWokenByForwardedRequest`.
+- **A load refused by an engine that was not answering is no longer a false "GPU busy".** A swap unloaded the old
+  model, then `POST /models/load` failed with `dial tcp ...: connect: connection refused`; the arbiter kept the old
+  route as resident and the proxy answered 503 "the GPU is busy: ..." while the card was free. The arbiter now records
+  the card as idle after a successful unload, retries a transient engine-unreachable load for `--load-retry-s`
+  (200 s default), and reports a typed load failure whose 503 names the engine and the real cause. `resident_info`
+  clears every route when the card goes idle, so a reader (including the old wake-guard mitigation that raced a swap
+  and could load a second model) never sees a stale owner. Regression:
+  `TestTransientLoadFailureIsRetried`, `TestTransientLoadFailureExhausts`, `TestLoadRefusalLeavesCardIdle`,
+  `TestLoadFailureIsNotReportedAsGpuBusy`, `TestQueueIdleClearsResidentInfo`.
+- **A picked waiter whose client walks away no longer wedges the queue.** If another
+  waiter's `pick` marked it chosen (and the card busy) just before the client's context
+  was canceled, the cancel branch removed the waiter but left `busy` set; every later
+  request parked forever. It now clears the chosen/busy state and broadcasts. A load
+  retry that is interrupted returns the caller's `context.Canceled`/`DeadlineExceeded`,
+  not the last connection error. A sleeping llama route is skipped by `SaveLive` too, so
+  a swap away from it never wakes it for a slot save just before the unload. Regression:
+  `TestCanceledChosenWaiterReleasesTheCard`, `TestLoadRetryHonorsCancellation`,
+  `TestSleepingModelIsNotSavedOnSwap`.
 - **`Load()` keeps entries and prefixes disjoint**: the chain replay promotes an ancestor's entry to a prefix alias and
   clears its last-key slot after the whole replay, so `Stats()`, the prompt-bound descent and the restart behave the
   same before and after restart; a chain line naming a removed duplicate drops, its alias points at the surviving
