@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A loaded engine whose arbiter thought the card was idle is reconciled instead of denied.**
+  After a swap failed on a cancelled client (llama.cpp kept loading the child), or after a proxy-only
+  restart, `resident` was empty while the engine held a model; every request then waited on the
+  free-VRAM gate for the model it was itself trying to load and was denied. `swap` now adopts a
+  target that is already loaded (or sleeping), finds another loaded route to unload before gating,
+  and runs the card transition under a context detached from the client cancel so a load the engine
+  will finish cannot become ownerless. Regression: `TestSwapAdoptsLoadedTargetWhenCardIsIdle`,
+  `TestSwapReconcilesHiddenLoadedRoute`, `TestSwapFinishesLoadAfterClientCancel`.
+
 ## 0.3.1 (2026-12-21)
 
 ### Fixed
