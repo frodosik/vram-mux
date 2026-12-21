@@ -535,40 +535,149 @@ func TestCanceledChosenWaiterReleasesTheCard(t *testing.T) {
 	next.release()
 }
 
-// A load retry that is waiting between attempts returns the caller's context
-// error, not the last connection error, when the client goes away.
+// A load retry called with a bounded context returns the caller's context
+// error, not the last connection error, when that context ends.
 func TestLoadRetryHonorsCancellation(t *testing.T) {
 	c := &card{free: 20 << 30}
-	ar, a, b := newTest(t, c, 32)
+	ar, _, b := newTest(t, c, 32)
 	ar.opt.LoadRetry = 5 * time.Second
-	ar.resident = a.id
-	refused := &url.Error{Op: "Post", URL: "http://127.0.0.1:8001/models/load", Err: syscall.ECONNREFUSED}
-	b.loadErr = refused
+	b.loadErr = &url.Error{Op: "Post", URL: "http://127.0.0.1:8001/models/load", Err: syscall.ECONNREFUSED}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	r := do(ctx, ar, "27b")
-	go func() {
-		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-			if loads(c.callsSince(0)) > 0 {
-				close(done)
-				return
-			}
-		}
-	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := ar.loadWithRetry(ctx, ar.byID[b.id])
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled retry error %v, want context.DeadlineExceeded", err)
+	}
+}
+
+// cancelingLoadEngine simulates a llama.cpp router whose child keeps loading
+// after the caller's context is canceled: it marks the model loaded on either
+// path, and returns the context error if the caller cancels.
+type cancelingLoadEngine struct {
+	*fakeEngine
+	started chan struct{}
+	release chan struct{}
+}
+
+func (e *cancelingLoadEngine) Load(ctx context.Context) error {
+	e.card.record("load " + e.id)
+	close(e.started)
 	select {
-	case <-done:
+	case <-e.release:
+		e.mu.Lock()
+		e.loaded = true
+		e.mu.Unlock()
+		return nil
+	case <-ctx.Done():
+		e.mu.Lock()
+		e.loaded = true
+		e.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+// Once a swap has started, a canceled client must not abort the load that the
+// engine will finish anyway: the model ends loaded and resident, not ownerless
+// on the card.
+func TestSwapFinishesLoadAfterClientCancel(t *testing.T) {
+	c := &card{free: 20 << 30}
+	a := &fakeEngine{id: "strata/flash", model: "flash", card: c, loaded: true}
+	base := &fakeEngine{id: "llama/27b", model: "27b", card: c}
+	b := &cancelingLoadEngine{fakeEngine: base, started: make(chan struct{}), release: make(chan struct{})}
+	ar := New(Options{
+		Routes: []Route{
+			{ID: a.id, Model: a.model, Namespace: "aaaaaaaaaaaa", Engine: a},
+			{ID: base.id, Model: base.model, Namespace: "bbbbbbbbbbbb", Engine: b},
+		},
+		MaxResidentStreak: 32, LoadTimeout: 30 * time.Second, VRAMMargin: 0,
+		VRAMFree: c.freeBytes, PollInterval: 10 * time.Millisecond,
+		Log: slog.New(slog.NewJSONHandler(quietWriter{}, nil)),
+	})
+	ar.resident = a.id
+	ctx, cancel := context.WithCancel(context.Background())
+	r := do(ctx, ar, "27b")
+	select {
+	case <-b.started:
 	case <-time.After(2 * time.Second):
-		close(done)
+		t.Fatal("the load did not start")
 	}
 	cancel()
+	// Let the old, un-detached path observe the cancellation before the engine
+	// finishes loading.
+	time.Sleep(20 * time.Millisecond)
+	close(b.release)
 	select {
-	case err := <-r.err:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled retry error %v, want context.Canceled", err)
+	case m := <-r.admitted:
+		if m != "27b" {
+			t.Fatalf("admitted %s, want 27b", m)
 		}
+		r.release()
+	case err := <-r.err:
+		t.Fatalf("the detached swap failed on a canceled client: %v", err)
 	case <-time.After(2 * time.Second):
-		t.Fatal("the canceled load retry did not return")
+		t.Fatal("the swap did not finish")
+	}
+	if ar.Resident() != base.id {
+		t.Errorf("resident %q after the canceled swap, want %s", ar.Resident(), base.id)
+	}
+}
+
+// A model already loaded on its engine while the arbiter believes the card is
+// idle is adopted, not re-loaded behind a VRAM gate that it is itself filling.
+func TestSwapAdoptsLoadedTargetWhenCardIsIdle(t *testing.T) {
+	c := &card{free: 5 << 30}
+	ar, a, b := newTest(t, c, 32)
+	ar.opt.LoadTimeout = 100 * time.Millisecond
+	ar.resident = ""
+	a.loaded = false
+	b.loaded = true
+	// Update the route copies the arbiter uses so the VRAM gate would reject a load.
+	r := ar.byID[b.id]
+	r.Need = 18 << 30
+	ar.byID[r.ID] = r
+	ar.byModel[r.Model] = r
+	ar.opt.Routes[1].Need = r.Need
+
+	req := do(context.Background(), ar, b.model)
+	select {
+	case m := <-req.admitted:
+		if m != b.model {
+			t.Fatalf("admitted %s, want %s", m, b.model)
+		}
+		req.release()
+	case err := <-req.err:
+		t.Fatalf("an already-loaded target was denied: %v", err)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("an already-loaded target was not adopted")
+	}
+	if ar.Resident() != b.id {
+		t.Errorf("resident %q, want %s", ar.Resident(), b.id)
+	}
+	if calls := c.callsSince(0); len(calls) != 0 {
+		t.Errorf("card calls %v, want none: the loaded target is adopted as it is", calls)
+	}
+}
+
+// A route that is loaded on the card while the arbiter believes the card is
+// idle is found and unloaded before the requested route is loaded.
+func TestSwapReconcilesHiddenLoadedRoute(t *testing.T) {
+	c := &card{free: 20 << 30}
+	ar, a, b := newTest(t, c, 32)
+	ar.resident = ""
+
+	req := do(context.Background(), ar, b.model)
+	if m := admittedAt(t, req); m != b.model {
+		t.Fatalf("admitted %s, want %s", m, b.model)
+	}
+	req.release()
+	if ar.Resident() != b.id {
+		t.Errorf("resident %q, want %s", ar.Resident(), b.id)
+	}
+	want := []string{"unload " + a.id + " 5m0s", "load " + b.id}
+	got := c.callsSince(0)
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("card calls %v, want %v", got, want)
 	}
 }
 

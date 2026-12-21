@@ -469,18 +469,41 @@ func (a *Arbiter) ensureLoaded(ctx context.Context, r Route) error {
 // swap gives the card to to. The order is fixed: save what the resident holds,
 // drain and unload it, check the free VRAM, then load. Nothing is polled on a
 // model the arbiter does not own.
+//
+// The swap owns the card transition: once it has unloaded the old route it uses
+// a context detached from the client's cancellation, so a client that walks away
+// cannot abort a load that the engine will finish anyway and leave the arbiter
+// believing the card is idle while the new model holds it. Before the VRAM gate
+// it reconciles the card: an engine that already holds a loaded route is adopted
+// (or unloaded when another route was requested). That closes both the
+// post-restart "resident is empty while a model is loaded" state and a load that
+// the engine completed after its request was canceled.
 func (a *Arbiter) swap(ctx context.Context, to Route) error {
 	from := a.resident
 	if from == to.ID {
 		return nil
 	}
+	opCtx := context.WithoutCancel(ctx)
 	t0 := time.Now()
+	if from == "" {
+		if id := a.findLoaded(opCtx); id != "" {
+			if id == to.ID {
+				a.adopt("", to.ID, t0)
+				return nil
+			}
+			a.resident = id
+			a.streak = 0
+			a.observe()
+			a.log().Warn("resident reconciled", "route", id)
+			from = id
+		}
+	}
 	if from != "" {
 		cur := a.byID[from]
 		if a.opt.SaveLive != nil {
-			a.opt.SaveLive(ctx, cur)
+			a.opt.SaveLive(opCtx, cur)
 		}
-		if err := cur.Engine.Unload(ctx, a.opt.DrainWait); err != nil {
+		if err := cur.Engine.Unload(opCtx, a.opt.DrainWait); err != nil {
 			a.blocked("unload")
 			a.log().Warn("yield refused", "route", cur.ID, "err", err)
 			return err
@@ -493,12 +516,19 @@ func (a *Arbiter) swap(ctx context.Context, to Route) error {
 		a.streak = 0
 		a.observe()
 	}
-	if err := a.waitForVRAM(ctx, to); err != nil {
+	if err := a.waitForVRAM(opCtx, to); err != nil {
 		a.blocked("vram")
 		a.log().Warn("not enough VRAM free to load", "route", to.ID, "need", to.Need, "margin", a.opt.VRAMMargin, "err", err)
 		return err
 	}
-	if err := a.loadWithRetry(ctx, to); err != nil {
+	if err := a.loadWithRetry(opCtx, to); err != nil {
+		// A load that returned an error may still have left the model resident
+		// (the router keeps starting its child after a cancellation or timeout).
+		// Keep the truth rather than leaving an ownerless model on the card.
+		if a.routeLoaded(opCtx, to) {
+			a.adopt(from, to.ID, t0)
+			return nil
+		}
 		a.blocked("load")
 		a.log().Warn("load refused", "route", to.ID, "err", err)
 		return &LoadFailed{Route: to.ID, Model: to.Model, Err: err}
@@ -511,6 +541,48 @@ func (a *Arbiter) swap(ctx context.Context, to Route) error {
 		a.opt.Observers.Swap(from, to.ID, d.Seconds())
 	}
 	return nil
+}
+
+// findLoaded returns the first route whose engine reports its model loaded or
+// sleeping. It is only used to reconcile an arbiter that believes the card is
+// idle; each probe has a short bound so a dead or hung engine cannot delay the
+// others.
+func (a *Arbiter) findLoaded(ctx context.Context) string {
+	for _, r := range a.opt.Routes {
+		if a.routeLoaded(ctx, r) {
+			return r.ID
+		}
+	}
+	return ""
+}
+
+// routeLoaded reports whether r's engine already holds its model. A status read
+// that fails is not evidence either way.
+func (a *Arbiter) routeLoaded(ctx context.Context, r Route) bool {
+	if r.Engine == nil {
+		return false
+	}
+	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	st, err := r.Engine.Status(sctx)
+	if err != nil {
+		return false
+	}
+	return st.Loaded || st.Sleeping
+}
+
+// adopt records a route already holding the card without loading or unloading
+// it. A real transition from a known route still notifies the observers so the
+// cache drops that route's live conversation.
+func (a *Arbiter) adopt(from, to string, t0 time.Time) {
+	a.resident = to
+	a.streak = 0
+	a.observe()
+	d := time.Since(t0)
+	a.log().Info("resident adopted", "from", from, "to", to, "ms", d.Milliseconds())
+	if from != "" && from != to && a.opt.Observers != nil {
+		a.opt.Observers.Swap(from, to, d.Seconds())
+	}
 }
 
 // loadWithRetry loads a route's model, retrying a transient engine-unreachable
