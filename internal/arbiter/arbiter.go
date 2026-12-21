@@ -412,6 +412,18 @@ func (a *Arbiter) pick() *waiter {
 			return choose(w)
 		}
 	}
+	if capped && a.resident != "" {
+		// The cap gives another route priority, but it must not block the
+		// resident when no other route is waiting: a one-route workload wedged
+		// at exactly MaxResidentStreak admissions with every waiter parked in
+		// cond.Wait, and stayed wedged until a request for another route arrived
+		// or the arbiter restarted.
+		for _, w := range a.queued {
+			if w.route == a.resident && room(w) {
+				return choose(w)
+			}
+		}
+	}
 	return nil
 }
 
