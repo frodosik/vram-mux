@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.2 (2026-12-21)
+
 ### Fixed
 
 - **A loaded engine whose arbiter thought the card was idle is reconciled instead of denied.**
