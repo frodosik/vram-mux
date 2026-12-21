@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.1 (2026-12-21)
+
 ### Fixed
 
 - **The resident streak cap no longer wedges a one-route workload.** After `--max-resident-streak`
