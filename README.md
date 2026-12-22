@@ -136,7 +136,11 @@ at least `--min-tokens` and clamped to 4 KB–256 KB/token, so a small conversat
 **Arbiter.** One card, many routes. A request for a non-resident route is queued; the resident route drains up to
 `--max-resident-streak` requests, then the card yields: the held conversation is saved, the engine is unloaded, the free-VRAM
 gate checks `--vram-margin-mib` plus the new route's `--strata-need-mib` floor, and the new model is loaded within
-`--load-timeout-s`. Loads are owned by the arbiter. A llama.cpp preset whose router reports `sleeping` counts as
+`--load-timeout-s`. Loads are owned by the arbiter. Before the gate the swap reconciles the card: an engine that already
+holds a loaded route is adopted, or unloaded when another route was requested, so a post-restart "resident is empty while
+a model holds the card" state cannot deny the request. The transition runs on a context detached from the client's
+cancellation, so a client that walks away cannot abort a load the engine will finish anyway; a load that returned an
+error but left the model resident is adopted, not refused. A llama.cpp preset whose router reports `sleeping` counts as
 resident: its child is still running and the forwarded request wakes it, because `/models/load` answers a sleeping
 child with 400 `model is already running`. A load that fails because the engine process is not answering (connection
 refused, a dropped connection) is retried for `--load-retry-s`; a refusal the engine itself answered fails open to the
