@@ -1,6 +1,6 @@
 # vram-mux
 
-**Multiplex multiple LLM engines (Strata + llama.cpp) on a single GPU with sub-400 ms NVMe KV-cache teleportation.**
+**Multiplex multiple LLM engines (Strata, llama.cpp and Citron) on a single GPU with sub-400 ms NVMe KV-cache teleportation.**
 
 **The problem.** A multi-agent coding rig on one 24 GB GPU — a fast MoE coder on Strata plus a lossless 27B
 architect/auditor on `llama-server` — normally pays for every model switch and every subagent fork with a wiped KV cache:
