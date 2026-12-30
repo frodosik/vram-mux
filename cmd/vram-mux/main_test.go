@@ -53,7 +53,18 @@ func TestConfig(t *testing.T) {
 		t.Errorf("half-life and prefix retention 0 accepted: %+v %v", c, err)
 	}
 
-	for _, args := range [][]string{{"--retention-days", "0"}, {"--upstream", "127.0.0.1:8081"}, {"--log-output", "syslog"}, {"--nope"},
+	// An unknown flag must not abort the arbiter: it is dropped with a warning.
+	if c, err := parse([]string{"--strata-model", "flash", "--no-such-flag=7", "--max-gib", "20"}); err != nil || c.MaxGiB != 20 {
+		t.Errorf("unknown flag dropped, config parsed: %+v %v", c, err)
+	}
+	if got := dropUnknownFlags([]string{"--nope", "7", "--max-gib", "20"}, map[string]bool{"max-gib": true}); strings.Join(got, " ") != "--max-gib 20" {
+		t.Errorf("dropUnknownFlags removed the flag and its value: %q", got)
+	}
+	if got := dropUnknownFlags([]string{"--nope=1", "--max-gib", "20"}, map[string]bool{"max-gib": true}); strings.Join(got, " ") != "--max-gib 20" {
+		t.Errorf("dropUnknownFlags removed the self-contained flag: %q", got)
+	}
+
+	for _, args := range [][]string{{"--retention-days", "0"}, {"--upstream", "127.0.0.1:8081"}, {"--log-output", "syslog"},
 		{"--save-min-gap-pct", "-1"}, {"--yield-regrow-tokens", "-1"}, {"--prefix-retention-hours", "-1"}, {"--evict-half-life-hours", "-1"}} {
 		if _, err := parse(args); err == nil {
 			t.Errorf("%v accepted", args)
