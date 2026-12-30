@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Optional `--resident-grace` (`RESIDENT_GRACE`, default `0s`) keeps a model available across short tool calls.
+  A competing route skips the wait at the resident streak cap.
+
+### Fixed
+
+- A route change now waits for all multiplexed resident requests to finish before saving or unloading the model.
+
 ## 0.3.2 (2026-12-21)
 
 ### Fixed

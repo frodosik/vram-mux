@@ -28,6 +28,9 @@ restore or a fresh read, never a wrong answer. That makes failing open safe.
 
 | case | behaviour | test |
 | --- | --- | --- |
+| Two agent loops pause between turns | A positive `--resident-grace` with a finite streak cap lets the resident return during a short gap. At the cap a competing route takes the next turn without grace. | `TestResidentGraceConfig`, `TestResidentGraceAgentLoops` |
+| A waiter leaves or arrives partway through grace | The deadline is fixed at the last release. Waiters share a wakeup, cancellation removes the waiter and a later arrival gets only the remaining time. An idle card incurs no extra wait after expiry. | `TestResidentGraceDeadline` |
+| A competing route arrives during multiplexed turns | A swap waits for every resident slot to drain, even at the cap or with grace disabled. Only the last release starts the gap. | `TestResidentGraceDrainsSlots` |
 | Any error or panic in the cache | the request goes through as if the proxy weren't there | `TestFailOpen`, `TestRestoreFailure` |
 | Strata version, model or settings changed | new fingerprint; files of the old one are deleted | `TestStrataRestartAndFingerprint`, `TestFingerprint` |
 | Partial, truncated or corrupt files | Strata writes atomically; leftover temporaries, empty files and old formats go at start; a file whose size changed is dropped before restore; one Strata rejects is deleted (one it lacked RAM for is kept) | `TestLoadCleansUp`, `TestCommitLookupAndCorruptFiles`, `TestRestoreFailure` |

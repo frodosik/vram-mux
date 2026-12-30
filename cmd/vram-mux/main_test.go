@@ -336,3 +336,22 @@ func TestRoutesEnvSeparates(t *testing.T) {
 		t.Errorf("second route from env: %+v", routes[2])
 	}
 }
+
+func TestResidentGraceConfig(t *testing.T) {
+	base := []string{"--strata-model=flash"}
+	if cfg, err := parse(base); err != nil || cfg.ResidentGrace != 0 {
+		t.Fatalf("default grace: %+v, %v", cfg, err)
+	}
+	t.Setenv("RESIDENT_GRACE", "750ms")
+	if cfg, err := parse(base); err != nil || cfg.ResidentGrace != 750*time.Millisecond {
+		t.Fatalf("env grace: %+v, %v", cfg, err)
+	}
+	for _, flag := range []string{"--resident-grace=-1s", "--max-resident-streak=0"} {
+		if _, err := parse(append(base, flag)); err == nil || !strings.Contains(err.Error(), "--resident-grace") {
+			t.Errorf("expected grace validation for %s, got %v", flag, err)
+		}
+	}
+	if cfg, err := parse(append(base, "--resident-grace=0", "--max-resident-streak=0")); err != nil || cfg.ResidentGrace != 0 {
+		t.Fatalf("disabling grace: %+v, %v", cfg, err)
+	}
+}

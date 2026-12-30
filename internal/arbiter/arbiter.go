@@ -75,8 +75,11 @@ type Options struct {
 	// MaxResidentStreak: admissions of the resident before a waiter may take the
 	// card; <= 0: unbounded
 	MaxResidentStreak int
-	DrainWait         time.Duration // how long an unload waits for a running turn (Strata's ?wait=)
-	LoadTimeout       time.Duration // the whole swap: drain, VRAM gate, load
+	// ResidentGrace bridges short gaps between resident turns. A positive
+	// streak cap bounds the number of gaps a competing route can wait through.
+	ResidentGrace time.Duration
+	DrainWait     time.Duration // how long an unload waits for a running turn (Strata's ?wait=)
+	LoadTimeout   time.Duration // the whole swap: drain, VRAM gate, load
 	// LoadRetry is how long a load that failed because the engine process was
 	// not answering (connection refused, a dropped or timed-out connection) is
 	// retried before the failure is reported. <= 0: min(LoadTimeout, 30s).
@@ -112,6 +115,9 @@ type Arbiter struct {
 	busy      bool           // a swap-path request is in flight: one at a time
 	inFlight  map[string]int // per route: admitted requests running right now
 	vramFails int
+
+	graceUntil time.Time   // fixed by the last release, never by a new arrival
+	graceWake  *time.Timer // shared by all waiters for this deadline
 }
 
 // waiter is one queued request. The scheduler marks exactly one of them chosen
@@ -252,11 +258,9 @@ func (a *Arbiter) Strict() bool {
 }
 
 // Acquire makes model's route the resident, waiting behind the resident's queued
-// requests, and returns the route with the release that gives the slot back. One
-// request runs at a time; the queue rule picks which one, and the chosen request
-// does its own swap, so a swap is always paid for by the request that asked for
-// the model. It is the arbiter's only entry point: it runs between requests,
-// never inside a forwarded one.
+// requests, and returns the route with the release that gives the slot back.
+// Resident turns may share slots. A route change waits for all of them to
+// finish and the chosen request runs its own swap.
 func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -325,13 +329,7 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 				a.cond.Broadcast()
 				return Route{}, nil, w.err
 			}
-			release := func() {
-				a.mu.Lock()
-				a.inFlight[w.route]--
-				a.cond.Broadcast()
-				a.mu.Unlock()
-			}
-			return r, release, nil
+			return r, func() { a.release(w.route, false) }, nil
 		}
 		if !a.busy {
 			a.pick()
@@ -365,14 +363,41 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 		a.streak++
 	}
 	a.observe()
-	release := func() {
-		a.mu.Lock()
+	return r, func() { a.release(w.route, true) }, nil
+}
+
+func (a *Arbiter) release(route string, exclusive bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if exclusive {
 		a.busy = false
-		a.inFlight[w.route]--
-		a.cond.Broadcast()
-		a.mu.Unlock()
 	}
-	return r, release, nil
+	a.inFlight[route]--
+	if a.inFlight[route] == 0 && a.opt.ResidentGrace > 0 && a.opt.MaxResidentStreak > 0 {
+		a.graceUntil = time.Now().Add(a.opt.ResidentGrace)
+	}
+	a.cond.Broadcast()
+}
+
+// holdResident runs under mu only when another route could take the card.
+// No timer runs on an idle queue. An old callback racing Stop can only ask
+// the picker to recheck the current deadline.
+func (a *Arbiter) holdResident() bool {
+	if a.graceUntil.IsZero() {
+		return false
+	}
+	left := time.Until(a.graceUntil)
+	if left <= 0 {
+		return false
+	}
+	if a.graceWake == nil {
+		a.graceWake = time.AfterFunc(left, func() {
+			a.mu.Lock()
+			a.cond.Broadcast()
+			a.mu.Unlock()
+		})
+	}
+	return true
 }
 
 // pick marks the waiter that runs next. The resident's queued turns go first, so
@@ -409,6 +434,12 @@ func (a *Arbiter) pick() *waiter {
 	// capped: the first waiter that wants another route, as before.
 	for _, w := range a.queued {
 		if w.route != a.resident && room(w) {
+			// Multiplexed turns do not set busy. Never save or unload
+			// underneath them, even when the streak cap has been reached.
+			if a.inFlight[a.resident] > 0 || (!capped && a.holdResident()) {
+				return nil
+			}
+			a.graceUntil = time.Time{}
 			return choose(w)
 		}
 	}
@@ -685,6 +716,10 @@ func (a *Arbiter) unqueue(w *waiter) {
 	for i, q := range a.queued {
 		if q == w {
 			a.queued = append(a.queued[:i], a.queued[i+1:]...)
+			if a.graceWake != nil && (len(a.queued) == 0 || w.route == a.resident) {
+				a.graceWake.Stop()
+				a.graceWake = nil
+			}
 			return
 		}
 	}

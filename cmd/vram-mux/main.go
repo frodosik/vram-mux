@@ -85,15 +85,17 @@ type config struct {
 
 	Routes []string `name:"route" env:"ROUTES" sep:" " help:"One route per occurrence: dialect|id|model|base|api-key|need-mib. Dialects: strata, llama, citron. Example: llama|llama/Swift-27B|qwen3.8-swift-1.5-architect|http://127.0.0.1:8001|secret|18000"`
 
-	MaxResidentStreak int     `name:"max-resident-streak" env:"MAX_RESIDENT_STREAK" default:"32" help:"Requests of the resident route drained before a waiter may take the card. 0: unbounded."`
-	VRAMMarginMiB     int64   `name:"vram-margin-mib" env:"VRAM_MARGIN_MIB" default:"1024" help:"Bytes that must stay free on the card before a route is loaded."`
-	DrainWaitS        float64 `name:"drain-wait-s" env:"DRAIN_WAIT_S" default:"300" help:"How long a yield waits for a running turn to finish."`
-	LoadTimeoutS      float64 `name:"load-timeout-s" env:"LOAD_TIMEOUT_S" default:"600" help:"The whole swap: drain, free-VRAM gate, load."`
-	LoadRetryS        float64 `name:"load-retry-s" env:"LOAD_RETRY_S" default:"200" help:"How long a load that failed because the engine was not answering (connection refused, dropped connection) is retried."`
-	VRAMSysfs         string  `name:"vram-sysfs" env:"VRAM_SYSFS" default:"/sys/class/drm/card0/device" help:"The amdgpu device node the free-VRAM gate reads."`
-	GPUIndex          int64   `name:"gpu-index" env:"GPU_INDEX" default:"-1" help:"The card nvidia-smi answers for when no amdgpu card is found: -1 picks the card with the most VRAM."`
-	VRAMPollS         float64 `name:"vram-poll-s" env:"VRAM_POLL_S" default:"2" help:"How often the free-VRAM gate re-reads the card while it waits for a load."`
-	BodyDivisor       int     `name:"body-divisor" env:"BODY_DIVISOR" default:"4" help:"Request bytes per token, the estimate for an engine that reports no token count. 0: never estimate."`
+	MaxResidentStreak int           `name:"max-resident-streak" env:"MAX_RESIDENT_STREAK" default:"32" help:"Requests of the resident route drained before a waiter may take the card. 0: unbounded."`
+	ResidentGrace     time.Duration `name:"resident-grace" env:"RESIDENT_GRACE" default:"0s" help:"Wait this long after the last resident turn for a follow-up before swapping (e.g. 750ms). Requires a finite streak cap. 0 disables."`
+
+	VRAMMarginMiB int64   `name:"vram-margin-mib" env:"VRAM_MARGIN_MIB" default:"1024" help:"Bytes that must stay free on the card before a route is loaded."`
+	DrainWaitS    float64 `name:"drain-wait-s" env:"DRAIN_WAIT_S" default:"300" help:"How long a yield waits for a running turn to finish."`
+	LoadTimeoutS  float64 `name:"load-timeout-s" env:"LOAD_TIMEOUT_S" default:"600" help:"The whole swap: drain, free-VRAM gate, load."`
+	LoadRetryS    float64 `name:"load-retry-s" env:"LOAD_RETRY_S" default:"200" help:"How long a load that failed because the engine was not answering (connection refused, dropped connection) is retried."`
+	VRAMSysfs     string  `name:"vram-sysfs" env:"VRAM_SYSFS" default:"/sys/class/drm/card0/device" help:"The amdgpu device node the free-VRAM gate reads."`
+	GPUIndex      int64   `name:"gpu-index" env:"GPU_INDEX" default:"-1" help:"The card nvidia-smi answers for when no amdgpu card is found: -1 picks the card with the most VRAM."`
+	VRAMPollS     float64 `name:"vram-poll-s" env:"VRAM_POLL_S" default:"2" help:"How often the free-VRAM gate re-reads the card while it waits for a load."`
+	BodyDivisor   int     `name:"body-divisor" env:"BODY_DIVISOR" default:"4" help:"Request bytes per token, the estimate for an engine that reports no token count. 0: never estimate."`
 
 	Log struct {
 		Output     string `env:"OUTPUT" enum:"stderr,file,both" default:"stderr" help:"Where logs go: stderr, file or both."`
@@ -113,6 +115,9 @@ type config struct {
 func (c *config) Validate() error {
 	if _, err := c.routes(); err != nil {
 		return err
+	}
+	if c.ResidentGrace < 0 || (c.ResidentGrace > 0 && c.MaxResidentStreak <= 0) {
+		return errors.New("--resident-grace must be nonnegative and requires --max-resident-streak > 0 when enabled")
 	}
 	if c.MaxGiB <= 0 || c.RetentionDays <= 0 || c.MinTokens < 1 || c.SnapshotBytesPerToken <= 0 || c.MaxBodyMiB < 1 ||
 		c.ShutdownS <= 0 || c.MinFreeMiB < 0 || c.IdleSaveS < 0 || c.MaxIdleSaveTokens < 0 || c.RegrowTokens < 0 ||
@@ -321,6 +326,7 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 	arb := arbiter.New(arbiter.Options{
 		Routes:            routes,
 		MaxResidentStreak: cfg.MaxResidentStreak,
+		ResidentGrace:     cfg.ResidentGrace,
 		DrainWait:         time.Duration(cfg.DrainWaitS * float64(time.Second)),
 		LoadTimeout:       time.Duration(cfg.LoadTimeoutS * float64(time.Second)),
 		LoadRetry:         time.Duration(cfg.LoadRetryS * float64(time.Second)),
