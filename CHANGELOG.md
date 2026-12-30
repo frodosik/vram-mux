@@ -6,6 +6,7 @@
 
 - Optional `--resident-grace` (`RESIDENT_GRACE`, default `0s`) keeps a model available across short tool calls.
   A competing route skips the wait at the resident streak cap.
+- [Offline comparison](docs/resident-grace-experiment.md) of handoffs and wait times across resident streak limits.
 
 ### Fixed
 
