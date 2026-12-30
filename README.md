@@ -53,9 +53,8 @@ A route handoff (drain + gate + load) costs ~4 s typical, 8–24 s worst. `examp
 - **KV slots survive unloads, across forks.** Conversations are written to NVMe keyed by the hash chain of their messages,
   with a prefix index over turn boundaries, so a `subagent_fork`, a return to an older turn, or a return after a full model
   swap restores the engine's cache — 84–389 ms instead of a 7–120 s re-prefill.
-- **It drains before it swaps.** The resident route keeps the card for `--max-resident-streak` requests and yields only to
-  requests already queued, so an agent fleet runs on the resident model without ping-pong, and the swap happens once, at a
-  quiet moment, with the conversation written first.
+- **It drains before it swaps.** Queued turns for the loaded model go first up to `--max-resident-streak`.
+  An optional `--resident-grace` gives an agent time to return from a short tool call before a competing route takes the card.
 
 ## Quick start
 
@@ -133,10 +132,10 @@ conversation it just served — not the route's stored count, which describes th
 reports nothing gets the `--body-divisor` estimate (request bytes per token). Bytes-per-token is learned only from saves of
 at least `--min-tokens` and clamped to 4 KB–256 KB/token, so a small conversation's file never poisons the next reserve.
 
-**Arbiter.** One card, many routes. A request for a non-resident route is queued; the resident route drains up to
-`--max-resident-streak` requests, then the card yields: the held conversation is saved, the engine is unloaded, the free-VRAM
-gate checks `--vram-margin-mib` plus the new route's `--strata-need-mib` floor, and the new model is loaded within
-`--load-timeout-s`. Loads are owned by the arbiter. Before the gate the swap reconciles the card: an engine that already
+**Arbiter.** One card, many routes. The resident route gets priority while it has queued turns and its streak is below
+`--max-resident-streak`. If another route is waiting, an empty resident queue or the streak cap triggers a handoff once
+all active slots finish. The arbiter saves the live conversation, unloads the engine, checks `--vram-margin-mib` plus
+the new route's `--strata-need-mib` floor and loads the new model within `--load-timeout-s`. Loads are owned by the arbiter. Before the gate the swap reconciles the card: an engine that already
 holds a loaded route is adopted, or unloaded when another route was requested, so a post-restart "resident is empty while
 a model holds the card" state cannot deny the request. The transition runs on a context detached from the client's
 cancellation, so a client that walks away cannot abort a load the engine will finish anyway; a load that returned an
@@ -146,6 +145,39 @@ child with 400 `model is already running`. A load that fails because the engine 
 refused, a dropped connection) is retried for `--load-retry-s`; a refusal the engine itself answered fails open to the
 engine. The card goes idle when an unload succeeds and the next load fails: `resident_info` reports no route, so the
 failure is not shown as "GPU busy".
+
+**Competing tool loops.** If two agents repeatedly call different models while their parent waits, try
+`--tool-grace=6s --resident-grace=0` in a controlled trial. Keep the existing positive streak cap for comparison.
+The proxy observes OpenAI Chat Completions on `/v1/chat/completions`. It waits only when all three conditions hold.
+
+1. The last active resident request ended successfully with `finish_reason=tool_calls`.
+2. That request itself returned a tool result within the configured interval after an earlier tool call on this route.
+3. All queued requests for other routes end in a message with `role=tool`.
+
+The deadline starts at release. A follow-up cannot extend an existing waiter's first deadline. A new non-tool
+request on another route ends the extra delay while maintaining queue order. Active generations, existing
+resident preference and slot draining can still add time. The streak cap wins. Route timing is a heuristic.
+Different clients sharing a model can look like one fast loop. An interactive tool continuation can wait too.
+This option does not recognize parentage, authenticate callers or provide owner priority.
+
+Streaming detection requires a complete final Chat Completions event followed by `data: [DONE]` and allows
+a usage frame. The proxy inspects at most the last 32 KiB of a reply for this hint. Oversized requests,
+unsupported formats, errors and incomplete replies get no hint. No request or response content is logged by
+this feature. Look for `tool grace` in the logs and compare completed work, swaps, elapsed time and the
+longest wait per route. A fast tool followed by a slow one can waste the remaining window. Disable with
+`--tool-grace=0`. Reproduce the two-agent simulation without a GPU using
+`go test -race -v -count=1 ./internal/arbiter -run '^TestToolGraceSiblings$'`.
+
+**General resident grace.** If the next turn arrives just after a swap starts, try
+`--resident-grace=750ms --max-resident-streak=3`. The grace period starts when the last active slot finishes.
+A competing request arriving 600 ms later waits at most the remaining 150 ms for a follow-up. If the resident returns,
+it can run another turn and start a fresh gap. At the third admission the next handoff skips grace. Without a competing
+request, the resident can continue past the cap.
+
+A competing chat can wait through two gaps **plus** the turns themselves and the swap. All callers share this policy
+on paths using the arbiter. Use a smaller cap for latency-sensitive traffic. Compare changes in `vram_mux_swaps_total`
+and `vram_mux_swap_seconds_sum` over equal workloads alongside per-route `acquire_ms` in the request log.
+Set `--resident-grace=0` to disable the wait and restore your previous streak setting.
 
 **Fail-open.** A failed save/restore, or a panic in the proxy's own logic, passes the request to the engine untouched. A
 file the engine rejects is deleted; a file it couldn't load for lack of RAM is kept for next time.
@@ -183,6 +215,8 @@ Every flag also has its UPPERCASE env var; the flag wins.
 | `--strata-need-mib` | `STRATA_NEED_MIB` | `0` | VRAM the Strata route needs to load: its floor, not what it fills; `0` = gate on margin only |
 | `--route` | `ROUTES` | (empty) | one per occurrence: `dialect\|id\|model\|base\|api-key\|need-mib`; dialects `strata`, `llama` and `citron`. `ROUTES` is space-separated, so one systemd `Environment=` line carries several routes (a comma inside a spec is one value) |
 | `--max-resident-streak` | `MAX_RESIDENT_STREAK` | `32` | resident requests drained before a waiter takes the card; `0` = unbounded |
+| `--resident-grace` | `RESIDENT_GRACE` | `0s` | gap allowed for a resident follow-up before swapping (e.g. `750ms`), requires a positive streak cap when enabled |
+| `--tool-grace` | `TOOL_GRACE` | `0s` | bounded wait for competing Chat Completions tool loops, requires a positive streak cap and general grace off |
 | `--vram-margin-mib` | `VRAM_MARGIN_MIB` | `1024` | free VRAM that must remain before a route loads |
 | `--drain-wait-s` | `DRAIN_WAIT_S` | `300` | how long a yield waits for a running turn |
 | `--load-timeout-s` | `LOAD_TIMEOUT_S` | `600` | the whole swap: drain, gate, load |

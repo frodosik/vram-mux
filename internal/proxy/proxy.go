@@ -279,8 +279,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a route that is not resident runs it on an engine whose model is not loaded,
 	// with no yield save of the conversation the card holds, beside the resident's
 	// turn. Admission is the same call for both paths.
+	trackTools := p.arb.ToolGraceEnabled() && r.URL.Path == "/v1/chat/completions" && int64(len(body)) <= p.maxBody
+	returning := trackTools && toolResult(body)
 	acqStart := time.Now()
-	rt, rel, err := p.arb.Acquire(r.Context(), model)
+	rt, rel, err := p.arb.AcquireTurn(r.Context(), model, returning)
 	acquireMs := time.Since(acqStart).Milliseconds()
 	if err != nil {
 		var nr *arbiter.NoRoute
@@ -298,7 +300,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.denied(w, r, model, err)
 		return
 	}
-	defer rel()
+	requested := false
+	defer func() { rel(requested && r.Context().Err() == nil) }()
 	if int64(len(body)) > p.maxBody {
 		// The body is streamed through as it is, unbuffered from here. No key, so
 		// no session copy, no restore: the request is registered as engine-touching
@@ -321,6 +324,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// tail starts with a newline so the first chunk can be seen as a line start
 	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK, tail: []byte{'\n'}}
+	if trackTools {
+		sw.tools = &toolTail{}
+	}
 	defer func() {
 		gone := r.Context().Err() != nil && !sw.done
 		p.cache.finish(t, sw.status, gone)
@@ -334,6 +340,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"status", sw.status, "client_gone", gone, "ms", time.Since(start).Milliseconds())
 	}()
 	p.proxies[t.route.id].ServeHTTP(sw, r)
+	if sw.tools != nil && sw.status == http.StatusOK && r.Context().Err() == nil {
+		requested = sw.tools.requested(sw.Header().Get("Content-Type"))
+		p.log.Debug("tool hints", "route", rt.ID, "returning", returning, "requested", requested)
+	}
 }
 
 // refused answers a request the proxy turned away, in the error shape the client
@@ -435,7 +445,8 @@ type statusWriter struct {
 	http.ResponseWriter
 	status int
 	wrote  bool
-	done   bool   // the stream reached its terminal event
+	done   bool // the stream reached its terminal event
+	tools  *toolTail
 	tail   []byte // the last bytes written, seeded with a newline at stream start
 }
 
@@ -471,7 +482,13 @@ func (s *statusWriter) Write(b []byte) (int, error) {
 			}
 		}
 	}
-	return s.ResponseWriter.Write(b)
+	n, err := s.ResponseWriter.Write(b)
+	if err != nil || n != len(b) {
+		s.tools = nil
+	} else if s.tools != nil {
+		s.tools.add(b)
+	}
+	return n, err
 }
 
 // doneMarkers are the events that close a stream in the three dialects; none of
