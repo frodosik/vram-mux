@@ -255,6 +255,7 @@ func twoRouteEnv(t *testing.T) (*Proxy, *stratatest.Fake, *llamaFake, *store.Sto
 // VRAM the 27B route asks for, the free VRAM the gate sees, and the time a swap
 // gets. Zero values are the plain environment.
 type envOpts struct {
+	toolGrace       time.Duration
 	strict          bool
 	maxIdleSave     int
 	idle            time.Duration
@@ -307,7 +308,7 @@ func twoRouteEnvWith(t *testing.T, o envOpts) (*Proxy, *stratatest.Fake, *llamaF
 				Namespace: store.NamespaceOf("llama", "swift"),
 				Engine:    engine.NewLlama(engine.Options{ID: "llama/swift", Model: "swift", Base: llamaServer.URL, APIKey: "k"})},
 		},
-		MaxResidentStreak: 32, LoadTimeout: loadTimeout, VRAMMargin: 0,
+		MaxResidentStreak: 32, ToolGrace: o.toolGrace, LoadTimeout: loadTimeout, VRAMMargin: 0,
 		VRAMFree:        o.vramFree,
 		PollInterval:    10 * time.Millisecond,
 		InitialResident: o.initialResident,

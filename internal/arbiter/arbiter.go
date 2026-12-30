@@ -78,8 +78,11 @@ type Options struct {
 	// ResidentGrace bridges short gaps between resident turns. A positive
 	// streak cap bounds the number of gaps a competing route can wait through.
 	ResidentGrace time.Duration
-	DrainWait     time.Duration // how long an unload waits for a running turn (Strata's ?wait=)
-	LoadTimeout   time.Duration // the whole swap: drain, VRAM gate, load
+	// ToolGrace restricts the wait to competing tool loops. It is mutually
+	// exclusive with ResidentGrace and never extends a waiter's first deadline.
+	ToolGrace   time.Duration
+	DrainWait   time.Duration // how long an unload waits for a running turn (Strata's ?wait=)
+	LoadTimeout time.Duration // the whole swap: drain, VRAM gate, load
 	// LoadRetry is how long a load that failed because the engine process was
 	// not answering (connection refused, a dropped or timed-out connection) is
 	// retried before the failure is reported. <= 0: min(LoadTimeout, 30s).
@@ -116,17 +119,21 @@ type Arbiter struct {
 	inFlight  map[string]int // per route: admitted requests running right now
 	vramFails int
 
-	graceUntil time.Time   // fixed by the last release, never by a new arrival
-	graceWake  *time.Timer // shared by all waiters for this deadline
+	lastTool   map[string]time.Time // last tool request per configured route
+	graceUntil time.Time            // fixed by the last release, never by a new arrival
+	graceWake  *time.Timer          // shared by all waiters for this deadline
 }
 
 // waiter is one queued request. The scheduler marks exactly one of them chosen
 // when the slot is free; the chosen one runs its own swap, then forwards.
 type waiter struct {
-	route  string // route id this request asks for
-	token  int
-	chosen bool
-	err    error
+	route      string    // route id this request asks for
+	toolReturn bool      // last message is a tool result, a scheduling hint only
+	quick      bool      // this result followed a recent tool request on the same route
+	toolUntil  time.Time // first competing gap, even across follow-up releases
+	token      int
+	chosen     bool
+	err        error
 }
 
 // Routes is the route list, in the order given: the first is the initial
@@ -167,7 +174,7 @@ func New(opt Options) *Arbiter {
 		opt.DrainWait = 300 * time.Second
 	}
 	a := &Arbiter{opt: opt, byID: map[string]Route{}, byModel: map[string]Route{},
-		slots: map[string]int{}, inFlight: map[string]int{}}
+		slots: map[string]int{}, inFlight: map[string]int{}, lastTool: map[string]time.Time{}}
 	a.cond = sync.NewCond(&a.mu)
 	for _, r := range opt.Routes {
 		a.byID[r.ID] = r
@@ -262,6 +269,28 @@ func (a *Arbiter) Strict() bool {
 // Resident turns may share slots. A route change waits for all of them to
 // finish and the chosen request runs its own swap.
 func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), error) {
+	r, release, err := a.AcquireTurn(ctx, model, false)
+	if err != nil {
+		return Route{}, nil, err
+	}
+	return r, func() { release(false) }, nil
+}
+
+// ToolGraceEnabled lets the proxy skip tool detection on the default path.
+func (a *Arbiter) ToolGraceEnabled() bool {
+	return a.opt.ToolGrace > 0 && a.opt.MaxResidentStreak > 0 && len(a.byID) > 1
+}
+
+// AcquireTurn is Acquire with two scheduling hints. A tool result may wait
+// briefly for a competing tool loop. Pass true on release only for a complete
+// reply requesting another tool. Neither hint changes the route or authority.
+func (a *Arbiter) AcquireTurn(ctx context.Context, model string, toolReturn bool) (Route, func(bool), error) {
+	// Count the tool gap before taking mu. A competing swap can hold it
+	// throughout a long load, even if the tool finished immediately.
+	var arrived time.Time
+	if toolReturn && a.ToolGraceEnabled() {
+		arrived = time.Now()
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	r, ok := a.byModel[model]
@@ -285,7 +314,12 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 			return Route{}, nil, &NoRoute{Model: model}
 		}
 	}
-	w := &waiter{route: r.ID, token: a.next}
+	w := &waiter{route: r.ID, token: a.next, toolReturn: toolReturn}
+	if last, ok := a.lastTool[r.ID]; ok && !arrived.IsZero() {
+		gap := arrived.Sub(last)
+		w.quick = gap >= 0 && gap < a.opt.ToolGrace
+		a.log().Debug("tool return", "route", r.ID, "gap_ms", gap.Milliseconds(), "quick", w.quick)
+	}
 	a.next++
 	a.queued = append(a.queued, w)
 	a.observe()
@@ -329,7 +363,7 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 				a.cond.Broadcast()
 				return Route{}, nil, w.err
 			}
-			return r, func() { a.release(w.route, false) }, nil
+			return r, func(toolCall bool) { a.release(w, false, toolCall) }, nil
 		}
 		if !a.busy {
 			a.pick()
@@ -363,18 +397,32 @@ func (a *Arbiter) Acquire(ctx context.Context, model string) (Route, func(), err
 		a.streak++
 	}
 	a.observe()
-	return r, func() { a.release(w.route, true) }, nil
+	return r, func(toolCall bool) { a.release(w, true, toolCall) }, nil
 }
 
-func (a *Arbiter) release(route string, exclusive bool) {
+func (a *Arbiter) release(w *waiter, exclusive, toolCall bool) {
+	route := w.route
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if exclusive {
 		a.busy = false
 	}
 	a.inFlight[route]--
-	if a.inFlight[route] == 0 && a.opt.ResidentGrace > 0 && a.opt.MaxResidentStreak > 0 {
-		a.graceUntil = time.Now().Add(a.opt.ResidentGrace)
+	if a.inFlight[route] == 0 && a.opt.MaxResidentStreak > 0 {
+		a.graceUntil = time.Time{}
+		switch {
+		case a.ToolGraceEnabled():
+			delete(a.lastTool, route)
+			if toolCall {
+				now := time.Now()
+				a.lastTool[route] = now
+				if w.quick {
+					a.graceUntil = now.Add(a.opt.ToolGrace)
+				}
+			}
+		case a.opt.ResidentGrace > 0:
+			a.graceUntil = time.Now().Add(a.opt.ResidentGrace)
+		}
 	}
 	a.cond.Broadcast()
 }
@@ -386,11 +434,33 @@ func (a *Arbiter) holdResident() bool {
 	if a.graceUntil.IsZero() {
 		return false
 	}
-	left := time.Until(a.graceUntil)
+	until := a.graceUntil
+	if a.ToolGraceEnabled() {
+		// A new conversation or an unknown request cancels the extra
+		// delay for the entire queue. Keep FIFO across competing routes.
+		for _, w := range a.queued {
+			if w.route == a.resident {
+				continue
+			}
+			if !w.toolReturn {
+				return false
+			}
+			if w.toolUntil.IsZero() {
+				w.toolUntil = a.graceUntil
+			}
+			if w.toolUntil.Before(until) {
+				until = w.toolUntil
+			}
+		}
+	}
+	left := time.Until(until)
 	if left <= 0 {
 		return false
 	}
 	if a.graceWake == nil {
+		if a.ToolGraceEnabled() {
+			a.log().Info("tool grace", "route", a.resident, "remaining_ms", left.Milliseconds())
+		}
 		a.graceWake = time.AfterFunc(left, func() {
 			a.mu.Lock()
 			a.cond.Broadcast()
@@ -716,7 +786,7 @@ func (a *Arbiter) unqueue(w *waiter) {
 	for i, q := range a.queued {
 		if q == w {
 			a.queued = append(a.queued[:i], a.queued[i+1:]...)
-			if a.graceWake != nil && (len(a.queued) == 0 || w.route == a.resident) {
+			if a.graceWake != nil {
 				a.graceWake.Stop()
 				a.graceWake = nil
 			}

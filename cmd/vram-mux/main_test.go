@@ -355,3 +355,19 @@ func TestResidentGraceConfig(t *testing.T) {
 		t.Fatalf("disabling grace: %+v, %v", cfg, err)
 	}
 }
+
+func TestToolGraceConfig(t *testing.T) {
+	base := []string{"--strata-model=flash"}
+	if cfg, err := parse(base); err != nil || cfg.ToolGrace != 0 {
+		t.Fatalf("default tool grace: %+v, %v", cfg, err)
+	}
+	t.Setenv("TOOL_GRACE", "6s")
+	if cfg, err := parse(base); err != nil || cfg.ToolGrace != 6*time.Second {
+		t.Fatalf("env tool grace: %+v, %v", cfg, err)
+	}
+	for _, flag := range []string{"--tool-grace=-1s", "--resident-grace=1s", "--max-resident-streak=0"} {
+		if _, err := parse(append(base, flag)); err == nil || !strings.Contains(err.Error(), "--tool-grace") {
+			t.Errorf("expected tool grace validation for %s, got %v", flag, err)
+		}
+	}
+}

@@ -87,6 +87,7 @@ type config struct {
 
 	MaxResidentStreak int           `name:"max-resident-streak" env:"MAX_RESIDENT_STREAK" default:"32" help:"Requests of the resident route drained before a waiter may take the card. 0: unbounded."`
 	ResidentGrace     time.Duration `name:"resident-grace" env:"RESIDENT_GRACE" default:"0s" help:"Wait this long after the last resident turn for a follow-up before swapping (e.g. 750ms). Requires a finite streak cap. 0 disables."`
+	ToolGrace         time.Duration `name:"tool-grace" env:"TOOL_GRACE" default:"0s" help:"Bounded wait between competing chat tool loops (e.g. 6s). Requires a finite streak cap and resident-grace off."`
 
 	VRAMMarginMiB int64   `name:"vram-margin-mib" env:"VRAM_MARGIN_MIB" default:"1024" help:"Bytes that must stay free on the card before a route is loaded."`
 	DrainWaitS    float64 `name:"drain-wait-s" env:"DRAIN_WAIT_S" default:"300" help:"How long a yield waits for a running turn to finish."`
@@ -118,6 +119,9 @@ func (c *config) Validate() error {
 	}
 	if c.ResidentGrace < 0 || (c.ResidentGrace > 0 && c.MaxResidentStreak <= 0) {
 		return errors.New("--resident-grace must be nonnegative and requires --max-resident-streak > 0 when enabled")
+	}
+	if c.ToolGrace < 0 || (c.ToolGrace > 0 && (c.MaxResidentStreak <= 0 || c.ResidentGrace != 0)) {
+		return errors.New("--tool-grace must be nonnegative and requires --max-resident-streak > 0 and --resident-grace=0 when enabled")
 	}
 	if c.MaxGiB <= 0 || c.RetentionDays <= 0 || c.MinTokens < 1 || c.SnapshotBytesPerToken <= 0 || c.MaxBodyMiB < 1 ||
 		c.ShutdownS <= 0 || c.MinFreeMiB < 0 || c.IdleSaveS < 0 || c.MaxIdleSaveTokens < 0 || c.RegrowTokens < 0 ||
@@ -327,6 +331,7 @@ func serve(ctx context.Context, cfg *config, log *slog.Logger, proxyL, adminL ne
 		Routes:            routes,
 		MaxResidentStreak: cfg.MaxResidentStreak,
 		ResidentGrace:     cfg.ResidentGrace,
+		ToolGrace:         cfg.ToolGrace,
 		DrainWait:         time.Duration(cfg.DrainWaitS * float64(time.Second)),
 		LoadTimeout:       time.Duration(cfg.LoadTimeoutS * float64(time.Second)),
 		LoadRetry:         time.Duration(cfg.LoadRetryS * float64(time.Second)),

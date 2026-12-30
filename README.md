@@ -146,7 +146,29 @@ refused, a dropped connection) is retried for `--load-retry-s`; a refusal the en
 engine. The card goes idle when an unload succeeds and the next load fails: `resident_info` reports no route, so the
 failure is not shown as "GPU busy".
 
-**Two agents alternating models.** If the next turn arrives just after a swap starts, try
+**Competing tool loops.** If two agents repeatedly call different models while their parent waits, try
+`--tool-grace=6s --resident-grace=0` in a controlled trial. Keep the existing positive streak cap for comparison.
+The proxy observes OpenAI Chat Completions on `/v1/chat/completions`. It waits only when all three conditions hold.
+
+1. The last active resident request ended successfully with `finish_reason=tool_calls`.
+2. That request itself returned a tool result within the configured interval after an earlier tool call on this route.
+3. All queued requests for other routes end in a message with `role=tool`.
+
+The deadline starts at release. A follow-up cannot extend an existing waiter's first deadline. A new non-tool
+request on another route ends the extra delay while maintaining queue order. Active generations, existing
+resident preference and slot draining can still add time. The streak cap wins. Route timing is a heuristic.
+Different clients sharing a model can look like one fast loop. An interactive tool continuation can wait too.
+This option does not recognize parentage, authenticate callers or provide owner priority.
+
+Streaming detection requires a complete final Chat Completions event followed by `data: [DONE]` and allows
+a usage frame. The proxy inspects at most the last 32 KiB of a reply for this hint. Oversized requests,
+unsupported formats, errors and incomplete replies get no hint. No request or response content is logged by
+this feature. Look for `tool grace` in the logs and compare completed work, swaps, elapsed time and the
+longest wait per route. A fast tool followed by a slow one can waste the remaining window. Disable with
+`--tool-grace=0`. Reproduce the two-agent simulation without a GPU using
+`go test -race -v -count=1 ./internal/arbiter -run '^TestToolGraceSiblings$'`.
+
+**General resident grace.** If the next turn arrives just after a swap starts, try
 `--resident-grace=750ms --max-resident-streak=3`. The grace period starts when the last active slot finishes.
 A competing request arriving 600 ms later waits at most the remaining 150 ms for a follow-up. If the resident returns,
 it can run another turn and start a fresh gap. At the third admission the next handoff skips grace. Without a competing
@@ -194,6 +216,7 @@ Every flag also has its UPPERCASE env var; the flag wins.
 | `--route` | `ROUTES` | (empty) | one per occurrence: `dialect\|id\|model\|base\|api-key\|need-mib`; dialects `strata`, `llama` and `citron`. `ROUTES` is space-separated, so one systemd `Environment=` line carries several routes (a comma inside a spec is one value) |
 | `--max-resident-streak` | `MAX_RESIDENT_STREAK` | `32` | resident requests drained before a waiter takes the card; `0` = unbounded |
 | `--resident-grace` | `RESIDENT_GRACE` | `0s` | gap allowed for a resident follow-up before swapping (e.g. `750ms`), requires a positive streak cap when enabled |
+| `--tool-grace` | `TOOL_GRACE` | `0s` | bounded wait for competing Chat Completions tool loops, requires a positive streak cap and general grace off |
 | `--vram-margin-mib` | `VRAM_MARGIN_MIB` | `1024` | free VRAM that must remain before a route loads |
 | `--drain-wait-s` | `DRAIN_WAIT_S` | `300` | how long a yield waits for a running turn |
 | `--load-timeout-s` | `LOAD_TIMEOUT_S` | `600` | the whole swap: drain, gate, load |

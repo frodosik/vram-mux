@@ -4,6 +4,9 @@
 
 ### Added
 
+- Optional `--tool-grace` waits briefly between competing Chat Completions tool loops when the resident
+  has already returned quickly from a tool. The default is off.
+
 - Optional `--resident-grace` (`RESIDENT_GRACE`, default `0s`) keeps a model available across short tool calls.
   A competing route skips the wait at the resident streak cap.
 
