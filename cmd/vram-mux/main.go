@@ -221,6 +221,55 @@ func (c *config) routes() ([]arbiter.Route, error) {
 	return out, nil
 }
 
+// flagNames collects every flag name this build knows, so an unknown flag in a
+// stale launch script can be dropped with a warning instead of aborting the
+// arbiter and taking inference down with it.
+func flagNames(k *kong.Kong) map[string]bool {
+	names := map[string]bool{"help": true, "version": true}
+	var walk func(n *kong.Node)
+	walk = func(n *kong.Node) {
+		for _, f := range n.Flags {
+			names[f.Name] = true
+			for _, a := range f.Aliases {
+				names[a] = true
+			}
+		}
+		for _, child := range n.Children {
+			walk(child)
+		}
+	}
+	if k.Model != nil {
+		walk(k.Model.Node)
+	}
+	return names
+}
+
+// dropUnknownFlags removes --flags this build does not know. A flag given as
+// "--name value" loses its value too; one given as "--name=value" is self-contained.
+func dropUnknownFlags(args []string, known map[string]bool) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "--") || a == "--" {
+			out = append(out, a)
+			continue
+		}
+		name := strings.TrimPrefix(a, "--")
+		if eq := strings.Index(name, "="); eq >= 0 {
+			name = name[:eq]
+		}
+		if known[name] {
+			out = append(out, a)
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "vram-mux: warning: ignoring unknown flag %s\n", a)
+		if !strings.Contains(a, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			i++
+		}
+	}
+	return out
+}
+
 func parse(args []string) (*config, error) {
 	var c config
 	k, err := kong.New(&c, kong.Name("vram-mux"),
@@ -229,7 +278,7 @@ func parse(args []string) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, err = k.Parse(args)
+	_, err = k.Parse(dropUnknownFlags(args, flagNames(k)))
 	return &c, err
 }
 
