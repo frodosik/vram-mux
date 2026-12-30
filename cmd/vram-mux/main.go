@@ -246,7 +246,7 @@ func flagNames(k *kong.Kong) map[string]bool {
 
 // dropUnknownFlags removes --flags this build does not know. A flag given as
 // "--name value" loses its value too; one given as "--name=value" is self-contained.
-func dropUnknownFlags(args []string, known map[string]bool) []string {
+func dropUnknownFlags(args []string, known map[string]bool, warnings io.Writer) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -262,7 +262,8 @@ func dropUnknownFlags(args []string, known map[string]bool) []string {
 			out = append(out, a)
 			continue
 		}
-		fmt.Fprintf(os.Stderr, "vram-mux: warning: ignoring unknown flag %s\n", a)
+		// Route and credential values may be sensitive even on a misspelled flag.
+		fmt.Fprintf(warnings, "vram-mux: warning: ignoring unknown flag %q\n", "--"+name)
 		if !strings.Contains(a, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 			i++
 		}
@@ -278,7 +279,7 @@ func parse(args []string) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, err = k.Parse(dropUnknownFlags(args, flagNames(k)))
+	_, err = k.Parse(dropUnknownFlags(args, flagNames(k), os.Stderr))
 	return &c, err
 }
 

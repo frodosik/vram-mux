@@ -28,6 +28,7 @@ restore or a fresh read, never a wrong answer. That makes failing open safe.
 
 | case | behaviour | test |
 | --- | --- | --- |
+| A launcher supplies an unknown option with an inline or separate value | Warn with the option name alone and preserve the following known option. | `TestUnknownFlagWarningsOmitValues` |
 | Two models compete while both agents perform tools | With tool grace enabled, the resident must have returned quickly from a previous tool call and requested another. Each competing waiter keeps its first deadline. Slow loops with no quick return do not incur the delay. | `TestToolGraceConfig`, `TestToolGraceSiblings`, `TestToolGraceDeadline` |
 | A prompt arrives while tool results are waiting | Drop the extra delay and preserve FIFO among competing routes. Cancellation of the last waiter disarms the wakeup. A completed answer without a tool request clears the hint. | `TestToolGraceNewPromptEndsWait`, `TestToolGraceDeadline`, `TestToolGraceAcrossProxy` |
 | Split streaming finish, text mentioning tools, or truncated replies | Use the final structured choice and stream terminator. Only timing depends on the hint. No tool arguments, session IDs or chat text enter the arbiter. | `TestToolGraceHints` |

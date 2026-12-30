@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- Startup warnings for unknown flags omit their values, including inline credentials.
+
 - A route change now waits for all multiplexed resident requests to finish before saving or unloading the model.
 
 ## 0.3.2 (2026-12-21)

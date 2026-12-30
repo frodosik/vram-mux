@@ -57,10 +57,10 @@ func TestConfig(t *testing.T) {
 	if c, err := parse([]string{"--strata-model", "flash", "--no-such-flag=7", "--max-gib", "20"}); err != nil || c.MaxGiB != 20 {
 		t.Errorf("unknown flag dropped, config parsed: %+v %v", c, err)
 	}
-	if got := dropUnknownFlags([]string{"--nope", "7", "--max-gib", "20"}, map[string]bool{"max-gib": true}); strings.Join(got, " ") != "--max-gib 20" {
+	if got := dropUnknownFlags([]string{"--nope", "7", "--max-gib", "20"}, map[string]bool{"max-gib": true}, io.Discard); strings.Join(got, " ") != "--max-gib 20" {
 		t.Errorf("dropUnknownFlags removed the flag and its value: %q", got)
 	}
-	if got := dropUnknownFlags([]string{"--nope=1", "--max-gib", "20"}, map[string]bool{"max-gib": true}); strings.Join(got, " ") != "--max-gib 20" {
+	if got := dropUnknownFlags([]string{"--nope=1", "--max-gib", "20"}, map[string]bool{"max-gib": true}, io.Discard); strings.Join(got, " ") != "--max-gib 20" {
 		t.Errorf("dropUnknownFlags removed the self-contained flag: %q", got)
 	}
 
@@ -380,5 +380,19 @@ func TestToolGraceConfig(t *testing.T) {
 		if _, err := parse(append(base, flag)); err == nil || !strings.Contains(err.Error(), "--tool-grace") {
 			t.Errorf("expected tool grace validation for %s, got %v", flag, err)
 		}
+	}
+}
+
+func TestUnknownFlagWarningsOmitValues(t *testing.T) {
+	var warnings bytes.Buffer
+	got := dropUnknownFlags([]string{"--rouet=engine|secret|123", "--old-key", "another-secret",
+		"--tool-grace=6s"}, map[string]bool{"tool-grace": true}, &warnings)
+	if len(got) != 1 || got[0] != "--tool-grace=6s" {
+		t.Errorf("known flag not preserved")
+	}
+	want := "vram-mux: warning: ignoring unknown flag \"--rouet\"\n" +
+		"vram-mux: warning: ignoring unknown flag \"--old-key\"\n"
+	if warnings.String() != want {
+		t.Errorf("expected only the two flag names in warnings, got %q", warnings.String())
 	}
 }
